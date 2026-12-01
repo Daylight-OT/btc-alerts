@@ -23,7 +23,6 @@ import hashlib
 import sqlite3
 
 # Create DB once
-# CHANGED: new DB name so old Binance spot candles do not mix with Bybit perp candles
 conn = sqlite3.connect("candles_bybit.db", check_same_thread=False)
 conn.execute("""
 CREATE TABLE IF NOT EXISTS candles (
@@ -39,9 +38,69 @@ app = FastAPI(title="BTC Forecast Engine")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 SYMBOL = "BTCUSDT"
-# CHANGED: Bybit perp intervals (Bybit uses 15, 30, 60, 120, 240, 720, D)
 VALID_INTERVALS = {"15m":"15","30m":"30","1h":"60","2h":"120","4h":"240","12h":"720","24h":"D"}
 MOVE_THRESHOLD = {"15m":0.3,"30m":0.4,"1h":0.6,"2h":0.8,"4h":1.0,"12h":1.2,"24h":1.5}
+
+# --- FIXED: Try Bybit (bytick) -> Bybit -> Binance, whichever works on Render ---
+def fetch_klines(interval="15m"):
+    bi = VALID_INTERVALS.get(interval, "15")
+    # 1 & 2. Bybit / Bytick
+    for base in ["https://api.bytick.com", "https://api.bybit.com"]:
+        try:
+            r = requests.get(
+                f"{base}/v5/market/kline",
+                params={"category": "linear", "symbol": SYMBOL, "interval": bi, "limit": 1000},
+                timeout=15, headers={"User-Agent": "Mozilla/5.0"}
+            )
+            j = r.json()
+            if j.get("retCode") != 0:
+                continue
+            rows = j["result"]["list"][::-1]  # newest-first -> oldest-first
+            data = [
+                [int(x[0]), str(x[1]), str(x[2]), str(x[3]), str(x[4]), str(x[5]), int(x[0]), "0", "0", "0", "0", "0"]
+                for x in rows
+            ]
+            if data:
+                return data
+        except Exception:
+            continue
+    # 3. Binance fallback - same BTCUSDT perp price, almost never blocked
+    try:
+        r = requests.get(
+            "https://api.binance.com/api/v3/klines",
+            params={"symbol": SYMBOL, "interval": interval, "limit": 1000},
+            timeout=15, headers={"User-Agent": "Mozilla/5.0"}
+        )
+        j = r.json()
+        data = [
+            [int(x[0]), str(x[1]), str(x[2]), str(x[3]), str(x[4]), str(x[5]), int(x[0]), "0", "0", "0", "0", "0"]
+            for x in j
+        ]
+        return data
+    except Exception:
+        return []
+
+def fetch_price():
+    # 1 & 2. Bybit / Bytick
+    for base in ["https://api.bytick.com", "https://api.bybit.com"]:
+        try:
+            r = requests.get(
+                f"{base}/v5/market/tickers",
+                params={"category": "linear", "symbol": SYMBOL},
+                timeout=10, headers={"User-Agent": "Mozilla/5.0"}
+            ).json()
+            return float(r["result"]["list"][0]["lastPrice"])
+        except Exception:
+            continue
+    # 3. Binance fallback
+    try:
+        r = requests.get(
+            "https://api.binance.com/api/v3/ticker/price",
+            params={"symbol": SYMBOL}, timeout=10
+        ).json()
+        return float(r["price"])
+    except Exception:
+        return 0.0
 
 def find_zones(df, current_price, interval="15m"):
     """Returns ONLY 1 strongest Supply + 1 strongest Demand - UNBROKEN only"""
@@ -49,12 +108,10 @@ def find_zones(df, current_price, interval="15m"):
     demand, supply = [], []
     for i in range(3, len(df)-1):
         move = (df['close'].iloc[i] - df['close'].iloc[i-3]) / df['close'].iloc[i-3] * 100
-        # FIXED: thicker zones 0.5% so they look like boxes not lines
         if move > threshold:
             base = float(df['low'].iloc[i-3])
             top = base*1.005
             bottom = base*0.995
-            # FIXED: skip if broken - price closed below zone after it formed
             broken = False
             for j in range(i, len(df)):
                 if float(df['close'].iloc[j]) < bottom:
@@ -66,7 +123,6 @@ def find_zones(df, current_price, interval="15m"):
             base = float(df['high'].iloc[i-3])
             top = base*1.005
             bottom = base*0.995
-            # FIXED: skip if broken - price closed above zone after it formed
             broken = False
             for j in range(i, len(df)):
                 if float(df['close'].iloc[j]) > top:
@@ -76,7 +132,6 @@ def find_zones(df, current_price, interval="15m"):
                 supply.append({"type":"supply","top":top,"bottom":bottom,"time":str(df['time'].iloc[i-3]),"score":abs(move),"strength":"strong" if move<-threshold*2.5 else "medium"})
     def pick(lst):
         if not lst: return None
-        # FIXED: dedupe overlapping zones - keep strongest, drop ones within 0.3% of it
         lst_sorted = sorted(lst, key=lambda x: x["score"], reverse=True)
         picked = lst_sorted[0]
         for z in lst_sorted:
@@ -161,33 +216,15 @@ def health(): return {"status":"live","time":datetime.now().isoformat()}
 
 @app.get("/api/zones")
 def get_zones(interval: str = "15m"):
-    bi = VALID_INTERVALS.get(interval, "15")
     try:
-        # CHANGED: Bybit BTC/USDT Perpetual - 1000 candles, category=linear
-        resp = requests.get(
-            "https://api.bytick.com/v5/market/kline",
-            params={"category": "linear", "symbol": SYMBOL, "interval": bi, "limit": 1000},
-            timeout=10
-        )
-        j = resp.json()
-        if j.get("retCode") != 0:
-            return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":str(j.get("retMsg"))}
-        # Bybit returns newest-first, reverse to oldest-first like Binance did
-        rows = j["result"]["list"][::-1]
-        # Convert to Binance-style kline format so the rest of the code is unchanged:
-        # [open_time, open, high, low, close, volume, ...]
-        data = [
-            [int(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]), str(r[5]), int(r[0]), "0", "0", "0", "0", "0"]
-            for r in rows
-        ]
+        data = fetch_klines(interval)
     except Exception as e:
         return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":str(e)}
     if not data:
-        return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":"Empty Bybit response"}
+        return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":"All sources failed (Bybit + Binance)"}
     df = pd.DataFrame(data, columns=['time','open','high','low','close','volume','a','b','c','d','e','f'])
     for c in ['open','high','low','close','volume']: df[c]=df[c].astype(float)
     df['time']=pd.to_datetime(df['time'], unit='ms')
-    # --- SAVE TO DB + LOAD LAST 1000 ---
     try:
         for _, row in df.iterrows():
             conn.execute(
@@ -196,14 +233,12 @@ def get_zones(interval: str = "15m"):
             )
         conn.commit()
     except Exception:
-        pass  # Don't kill price if SQLite is read-only on Vercel
-    # FIXED: last 1000 only
+        pass
     df = pd.read_sql(
         "SELECT * FROM (SELECT * FROM candles WHERE interval=? ORDER BY open_time DESC LIMIT 1000) ORDER BY open_time ASC",
         conn, params=(interval,)
     )
     df['time'] = pd.to_datetime(df['open_time'], unit='ms')
-    # --- END DB ---
     current_price=float(df['close'].iloc[-1])
     zones=find_zones(df, current_price, interval)
     patterns, alerts = detect_patterns(df, zones, current_price)
@@ -277,13 +312,10 @@ async def live_price(websocket: WebSocket):
     await websocket.accept()
     while True:
         try:
-            # CHANGED: Bybit perp ticker
-            r = requests.get(
-                "https://api.bytick.com/v5/market/tickers",
-                timeout=5,
-                params={"category": "linear", "symbol": SYMBOL}
-            ).json()
-            price = float(r["result"]["list"][0]["lastPrice"])
+            price = fetch_price()
+            if price == 0:
+                await asyncio.sleep(1)
+                continue
             await websocket.send_text(json.dumps({"price": price, "time": datetime.now().isoformat(), "symbol": "BTC/USDT"}))
             await asyncio.sleep(1)
         except: break
