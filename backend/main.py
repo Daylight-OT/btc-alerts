@@ -165,7 +165,7 @@ def get_zones(interval: str = "15m"):
     try:
         # CHANGED: Bybit BTC/USDT Perpetual - 1000 candles, category=linear
         resp = requests.get(
-            "https://api.bybit.com/v5/market/kline",
+            "https://api.bytick.com/v5/market/kline",
             params={"category": "linear", "symbol": SYMBOL, "interval": bi, "limit": 1000},
             timeout=10
         )
@@ -279,7 +279,7 @@ async def live_price(websocket: WebSocket):
         try:
             # CHANGED: Bybit perp ticker
             r = requests.get(
-                "https://api.bybit.com/v5/market/tickers",
+                "https://api.bytick.com/v5/market/tickers",
                 timeout=5,
                 params={"category": "linear", "symbol": SYMBOL}
             ).json()
