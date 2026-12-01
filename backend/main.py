@@ -1,7 +1,7 @@
 # backend/main.py - BTC Live Engine
 # ============================================
 # WHAT THIS FILE DOES:
-# 1. /api/zones - Fetches BTC candles from Binance + finds Demand/Supply zones + Patterns
+# 1. /api/zones - Fetches BTC candles from Bybit Perpetual + finds Demand/Supply zones + Patterns
 # 2. /ws/live - Streams live BTC price every 1s (TradingView-style tick)
 # 3. /api/news - LIVE News from RSS (CoinDesk, CoinTelegraph, FXStreet)
 # --------------------------------------------
@@ -23,7 +23,8 @@ import hashlib
 import sqlite3
 
 # Create DB once
-conn = sqlite3.connect("candles.db", check_same_thread=False)
+# CHANGED: new DB name so old Binance spot candles do not mix with Bybit perp candles
+conn = sqlite3.connect("candles_bybit.db", check_same_thread=False)
 conn.execute("""
 CREATE TABLE IF NOT EXISTS candles (
     interval TEXT,
@@ -38,7 +39,8 @@ app = FastAPI(title="BTC Forecast Engine")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 SYMBOL = "BTCUSDT"
-VALID_INTERVALS = {"15m":"15m","30m":"30m","1h":"1h","2h":"2h","4h":"4h","12h":"12h","24h":"1d"}
+# CHANGED: Bybit perp intervals (Bybit uses 15, 30, 60, 120, 240, 720, D)
+VALID_INTERVALS = {"15m":"15","30m":"30","1h":"60","2h":"120","4h":"240","12h":"720","24h":"D"}
 MOVE_THRESHOLD = {"15m":0.3,"30m":0.4,"1h":0.6,"2h":0.8,"4h":1.0,"12h":1.2,"24h":1.5}
 
 def find_zones(df, current_price, interval="15m"):
@@ -159,26 +161,45 @@ def health(): return {"status":"live","time":datetime.now().isoformat()}
 
 @app.get("/api/zones")
 def get_zones(interval: str = "15m"):
-    bi = VALID_INTERVALS.get(interval, "15m")
+    bi = VALID_INTERVALS.get(interval, "15")
     try:
-        resp = requests.get("https://api.binance.com/api/v3/klines", params={"symbol":SYMBOL,"interval":bi,"limit":1000}, timeout=10)
-        data = resp.json()
+        # CHANGED: Bybit BTC/USDT Perpetual - 1000 candles, category=linear
+        resp = requests.get(
+            "https://api.bybit.com/v5/market/kline",
+            params={"category": "linear", "symbol": SYMBOL, "interval": bi, "limit": 1000},
+            timeout=10
+        )
+        j = resp.json()
+        if j.get("retCode") != 0:
+            return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":str(j.get("retMsg"))}
+        # Bybit returns newest-first, reverse to oldest-first like Binance did
+        rows = j["result"]["list"][::-1]
+        # Convert to Binance-style kline format so the rest of the code is unchanged:
+        # [open_time, open, high, low, close, volume, ...]
+        data = [
+            [int(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]), str(r[5]), int(r[0]), "0", "0", "0", "0", "0"]
+            for r in rows
+        ]
     except Exception as e:
         return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":str(e)}
-    if isinstance(data, dict): return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":str(data)}
+    if not data:
+        return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":"Empty Bybit response"}
     df = pd.DataFrame(data, columns=['time','open','high','low','close','volume','a','b','c','d','e','f'])
     for c in ['open','high','low','close','volume']: df[c]=df[c].astype(float)
     df['time']=pd.to_datetime(df['time'], unit='ms')
-    # --- SAVE TO DB + LOAD LAST 3000 ---
-    for _, row in df.iterrows():
-        conn.execute(
-            "INSERT OR IGNORE INTO candles VALUES (?,?,?,?,?,?,?)",
-            (interval, int(row['time'].timestamp()*1000), row['open'], row['high'], row['low'], row['close'], row['volume'])
-        )
-    conn.commit()
-    # FIXED: last 3000 only, not infinite - remembers 50k but no clutter
+    # --- SAVE TO DB + LOAD LAST 1000 ---
+    try:
+        for _, row in df.iterrows():
+            conn.execute(
+                "INSERT OR IGNORE INTO candles VALUES (?,?,?,?,?,?,?)",
+                (interval, int(row['time'].timestamp()*1000), row['open'], row['high'], row['low'], row['close'], row['volume'])
+            )
+        conn.commit()
+    except Exception:
+        pass  # Don't kill price if SQLite is read-only on Vercel
+    # FIXED: last 1000 only
     df = pd.read_sql(
-        "SELECT * FROM (SELECT * FROM candles WHERE interval=? ORDER BY open_time DESC LIMIT 3000) ORDER BY open_time ASC",
+        "SELECT * FROM (SELECT * FROM candles WHERE interval=? ORDER BY open_time DESC LIMIT 1000) ORDER BY open_time ASC",
         conn, params=(interval,)
     )
     df['time'] = pd.to_datetime(df['open_time'], unit='ms')
@@ -256,7 +277,13 @@ async def live_price(websocket: WebSocket):
     await websocket.accept()
     while True:
         try:
-            r=requests.get("https://api.binance.com/api/v3/ticker/price", timeout=5, params={"symbol":SYMBOL}).json()
-            await websocket.send_text(json.dumps({"price":float(r['price']),"time":datetime.now().isoformat(),"symbol":"BTC/USDT"}))
+            # CHANGED: Bybit perp ticker
+            r = requests.get(
+                "https://api.bybit.com/v5/market/tickers",
+                timeout=5,
+                params={"category": "linear", "symbol": SYMBOL}
+            ).json()
+            price = float(r["result"]["list"][0]["lastPrice"])
+            await websocket.send_text(json.dumps({"price": price, "time": datetime.now().isoformat(), "symbol": "BTC/USDT"}))
             await asyncio.sleep(1)
         except: break
