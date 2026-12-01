@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { createChart, ColorType, CandlestickSeries, LineStyle } from 'lightweight-charts'
 
-const API = process.env.NEXT_PUBLIC_API_URL || "https://btc-alerts-two.vercel.app" 
+const API = process.env.NEXT_PUBLIC_API_URL || "https://btc-alerts-a8td.onrender.com" 
 const WS_URL = API.replace("http://","ws://").replace("https://","wss://")
 
 type Tool = 'cross' | 'trend' | 'hline' | 'fib' | 'short' | 'range' | 'long' | 'path' | 'rect'
