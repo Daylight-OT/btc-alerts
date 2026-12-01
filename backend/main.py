@@ -1,7 +1,7 @@
 # backend/main.py - BTC Live Engine
 # ============================================
 # WHAT THIS FILE DOES:
-# 1. /api/zones - Fetches BTC candles from Bybit Perpetual + finds Demand/Supply zones + Patterns
+# 1. /api/zones - Fetches BTC candles + finds Demand/Supply zones + Patterns
 # 2. /ws/live - Streams live BTC price every 1s (TradingView-style tick)
 # 3. /api/news - LIVE News from RSS (CoinDesk, CoinTelegraph, FXStreet)
 # --------------------------------------------
@@ -22,8 +22,8 @@ from datetime import datetime
 import hashlib
 import sqlite3
 
-# Create DB once
-conn = sqlite3.connect("candles_bybit.db", check_same_thread=False)
+# Create DB once - NEW name so old blocked/empty data does not mix in
+conn = sqlite3.connect("candles_kraken.db", check_same_thread=False)
 conn.execute("""
 CREATE TABLE IF NOT EXISTS candles (
     interval TEXT,
@@ -41,10 +41,11 @@ SYMBOL = "BTCUSDT"
 VALID_INTERVALS = {"15m":"15","30m":"30","1h":"60","2h":"120","4h":"240","12h":"720","24h":"D"}
 MOVE_THRESHOLD = {"15m":0.3,"30m":0.4,"1h":0.6,"2h":0.8,"4h":1.0,"12h":1.2,"24h":1.5}
 
-# --- FIXED: Try Bybit (bytick) -> Bybit -> Binance, whichever works on Render ---
+# --- FIXED: Kraken + Coinbase work from Render US, Bybit/Binance block US IPs ---
+# Order: Bybit -> Kraken -> Coinbase. Whichever works first is used.
 def fetch_klines(interval="15m"):
     bi = VALID_INTERVALS.get(interval, "15")
-    # 1 & 2. Bybit / Bytick
+    # 1. Bybit / Bytick - try first (closest to perp price)
     for base in ["https://api.bytick.com", "https://api.bybit.com"]:
         try:
             r = requests.get(
@@ -55,7 +56,7 @@ def fetch_klines(interval="15m"):
             j = r.json()
             if j.get("retCode") != 0:
                 continue
-            rows = j["result"]["list"][::-1]  # newest-first -> oldest-first
+            rows = j["result"]["list"][::-1]
             data = [
                 [int(x[0]), str(x[1]), str(x[2]), str(x[3]), str(x[4]), str(x[5]), int(x[0]), "0", "0", "0", "0", "0"]
                 for x in rows
@@ -64,24 +65,46 @@ def fetch_klines(interval="15m"):
                 return data
         except Exception:
             continue
-    # 3. Binance fallback - same BTCUSDT perp price, almost never blocked
+    # 2. Kraken - works from Render US
     try:
+        kraken_interval = {"15m":15,"30m":30,"1h":60,"2h":120,"4h":240,"12h":720,"24h":1440}.get(interval, 15)
         r = requests.get(
-            "https://api.binance.com/api/v3/klines",
-            params={"symbol": SYMBOL, "interval": interval, "limit": 1000},
+            "https://api.kraken.com/0/public/OHLC",
+            params={"pair": "XBTUSD", "interval": kraken_interval},
             timeout=15, headers={"User-Agent": "Mozilla/5.0"}
         )
         j = r.json()
+        # result has {pair: [...], "last": ...} - pick the list, not "last"
+        rows = next(v for v in j["result"].values() if isinstance(v, list))
+        # Kraken: [time, open, high, low, close, vwap, volume, count]
         data = [
-            [int(x[0]), str(x[1]), str(x[2]), str(x[3]), str(x[4]), str(x[5]), int(x[0]), "0", "0", "0", "0", "0"]
-            for x in j
+            [int(float(x[0])*1000), str(x[1]), str(x[2]), str(x[3]), str(x[4]), str(x[6]), int(float(x[0])*1000), "0", "0", "0", "0", "0"]
+            for x in rows
+        ]
+        if data:
+            return data
+    except Exception:
+        pass
+    # 3. Coinbase fallback
+    try:
+        gran = {"15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400}.get(interval, 900)
+        r = requests.get(
+            "https://api.exchange.coinbase.com/products/BTC-USD/candles",
+            params={"granularity": gran},
+            timeout=15, headers={"User-Agent": "Mozilla/5.0"}
+        )
+        j = r.json()
+        # Coinbase: [time, low, high, open, close, volume] - newest first, reverse it
+        data = [
+            [int(x[0]*1000), str(x[3]), str(x[2]), str(x[1]), str(x[4]), str(x[5]), int(x[0]*1000), "0", "0", "0", "0", "0"]
+            for x in j[::-1]
         ]
         return data
     except Exception:
         return []
 
 def fetch_price():
-    # 1 & 2. Bybit / Bytick
+    # 1. Bybit / Bytick
     for base in ["https://api.bytick.com", "https://api.bybit.com"]:
         try:
             r = requests.get(
@@ -92,11 +115,21 @@ def fetch_price():
             return float(r["result"]["list"][0]["lastPrice"])
         except Exception:
             continue
-    # 3. Binance fallback
+    # 2. Kraken
     try:
         r = requests.get(
-            "https://api.binance.com/api/v3/ticker/price",
-            params={"symbol": SYMBOL}, timeout=10
+            "https://api.kraken.com/0/public/Ticker",
+            params={"pair": "XBTUSD"}, timeout=10
+        ).json()
+        pair_data = next(v for v in r["result"].values() if isinstance(v, dict))
+        return float(pair_data["c"][0])
+    except Exception:
+        pass
+    # 3. Coinbase
+    try:
+        r = requests.get(
+            "https://api.exchange.coinbase.com/products/BTC-USD/ticker",
+            timeout=10, headers={"User-Agent": "Mozilla/5.0"}
         ).json()
         return float(r["price"])
     except Exception:
@@ -221,7 +254,7 @@ def get_zones(interval: str = "15m"):
     except Exception as e:
         return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":str(e)}
     if not data:
-        return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":"All sources failed (Bybit + Binance)"}
+        return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":"All sources failed (Bybit + Kraken + Coinbase)"}
     df = pd.DataFrame(data, columns=['time','open','high','low','close','volume','a','b','c','d','e','f'])
     for c in ['open','high','low','close','volume']: df[c]=df[c].astype(float)
     df['time']=pd.to_datetime(df['time'], unit='ms')
