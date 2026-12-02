@@ -40,17 +40,13 @@ export default function Home() {
   const magnetRef = useRef(true)
   const candlesRef = useRef<any[]>([])
   const hasLoadedGlobalRef = useRef(false)
-
-  // TradingView layout
   const [showTopBar, setShowTopBar] = useState(true)
   const [showForecast, setShowForecast] = useState(false)
-  const [showOB, setShowOB] = useState(true)
+  // FIX OB: hidden first, dot toggle
+  const [showOB, setShowOB] = useState(false)
   const [orderBlocks, setOrderBlocks] = useState<OB[]>([])
-
-  // NEW: Landscape fullscreen
   const [isLandscape, setIsLandscape] = useState(false)
   const [showLandscapeControls, setShowLandscapeControls] = useState(false)
-
   const [history, setHistory] = useState<any[]>(() => {
     if (typeof window === 'undefined') return []
     try { return JSON.parse(localStorage.getItem("alertHistory") || "[]") } catch { return [] }
@@ -63,7 +59,6 @@ export default function Home() {
     { horizon: '24h', trend: 'UP', conf: 58 },
   ])
 
-  // Detect Order Blocks - BOTH, only nearest 1 each to stop overlap
   const calcOrderBlocks = useCallback((candles: any[]) => {
     if (candles.length < 10) return []
     const obs: OB[] = []
@@ -71,17 +66,15 @@ export default function Home() {
       const c = candles[i]
       const isDown = c.close < c.open
       const isUp = c.close > c.open
+      const bodyTop = Math.max(c.open, c.close)
+      const bodyBottom = Math.min(c.open, c.close)
       if (isDown) {
         const move = (candles[i+3].close - c.low) / c.low
-        if (move > 0.015) {
-          obs.push({ id: i, type: 'bullish', top: c.high, bottom: c.low, time: c.time, endTime: candles[candles.length-1].time })
-        }
+        if (move > 0.015) obs.push({ id: i, type: 'bullish', top: bodyTop, bottom: bodyBottom, time: c.time, endTime: candles[candles.length-1].time })
       }
       if (isUp) {
         const move = (c.high - candles[i+3].close) / c.high
-        if (move > 0.015) {
-          obs.push({ id: 10000+i, type: 'bearish', top: c.high, bottom: c.low, time: c.time, endTime: candles[candles.length-1].time })
-        }
+        if (move > 0.015) obs.push({ id: 10000+i, type: 'bearish', top: bodyTop, bottom: bodyBottom, time: c.time, endTime: candles[candles.length-1].time })
       }
     }
     const lastPrice = candles[candles.length-1].close
@@ -89,30 +82,72 @@ export default function Home() {
       if (o.type === 'bullish') return lastPrice > o.bottom
       return lastPrice < o.top
     })
-    // FIX: only nearest 1 each - no overlap
-    const bullish = fresh.filter(o=>o.type==='bullish').sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,1)
-    const bearish = fresh.filter(o=>o.type==='bearish').sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,1)
-    return [...bullish, ...bearish]
+    const lastTime = candles[candles.length-1].time
+    const interval = candles.length > 1 ? Number(candles[1].time) - Number(candles[0].time) : 3600
+    const cutoff = lastTime - interval * 30
+    const bullishBelow = fresh.filter(o => o.type === 'bullish' && o.time >= cutoff && lastPrice > o.bottom).sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,1)
+    const bearishAbove = fresh.filter(o => o.type === 'bearish' && o.time >= cutoff && lastPrice < o.top).sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,1)
+    return [...bullishBelow, ...bearishAbove]
   }, [])
 
-  // Landscape detection
+  // FIX PRICE: Direct Bybit BTCUSDT Perp live feed - no backend lag, same as your Bybit app
+  useEffect(() => {
+    let ws: WebSocket | null = null
+    let retry: any = null
+    const connect = () => {
+      try {
+        ws = new WebSocket('wss://stream.bybit.com/v5/public/linear')
+        ws.onopen = () => {
+          ws?.send(JSON.stringify({ op: 'subscribe', args: ['tickers.BTCUSDT'] }))
+        }
+        ws.onmessage = (e) => {
+          try {
+            const d = JSON.parse(e.data)
+            const p = Number(d?.data?.lastPrice)
+            if (!p) return
+            setPrice(p)
+            setStatus('LIVE • Bybit Perp')
+            // Update live candle in real-time with Bybit price
+            const series = candleRef.current
+            const candles = candlesRef.current
+            if (series && candles.length) {
+              const last = candles[candles.length - 1]
+              const INTERVAL_SECONDS:any = { "15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400 }
+              const intervalSec = INTERVAL_SECONDS[timeframe] || 3600
+              const nowSec = Math.floor(Date.now()/1000)
+              const candleTime = Math.floor(nowSec/intervalSec)*intervalSec
+              if (candleTime === last.time) {
+                const updated = { ...last, close: p, high: Math.max(last.high, p), low: Math.min(last.low, p) }
+                candles[candles.length-1] = updated
+                series.update(updated)
+                candlesRef.current = [...candles]
+                setOrderBlocks(calcOrderBlocks(candles))
+              } else if (candleTime > last.time) {
+                const nc = { time: candleTime as any, open: p, high: p, low: p, close: p }
+                candles.push(nc)
+                series.update(nc)
+                candlesRef.current = [...candles]
+                setOrderBlocks(calcOrderBlocks(candles))
+              }
+            }
+          } catch {}
+        }
+        ws.onclose = () => { retry = setTimeout(connect, 3000) }
+        ws.onerror = () => { try { ws?.close() } catch {} }
+      } catch {}
+    }
+    connect()
+    return () => { if (retry) clearTimeout(retry); try { ws?.close() } catch {} }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeframe, calcOrderBlocks])
+
   useEffect(() => {
     const check = () => setIsLandscape(window.innerWidth > window.innerHeight)
     check()
     window.addEventListener('resize', check)
     window.addEventListener('orientationchange', check)
-    return () => {
-      window.removeEventListener('resize', check)
-      window.removeEventListener('orientationchange', check)
-    }
+    return () => { window.removeEventListener('resize', check); window.removeEventListener('orientationchange', check) }
   }, [])
-
-  // Auto-hide landscape controls after 3s
-  useEffect(() => {
-    if (!showLandscapeControls) return
-    const t = setTimeout(() => setShowLandscapeControls(false), 3000)
-    return () => clearTimeout(t)
-  }, [showLandscapeControls])
 
   useEffect(() => { fetch(`${API}/api/events`).then(r=>r.json()).then(d=>setEvents(d.events||[])).catch(()=>{}) }, [])
   const pushAlert = (a:any) => {
@@ -135,34 +170,19 @@ export default function Home() {
       if (globalRaw) { const p = JSON.parse(globalRaw); if (Array.isArray(p)) return p }
       const merged: Drawing[] = []; const seen = new Set<number>()
       ;["15m","30m","1h","2h","4h","12h","24h"].forEach(tf => {
-        try {
-          const raw = localStorage.getItem(`drawings_${tf}`); if (!raw) return
-          const arr = JSON.parse(raw); if (!Array.isArray(arr)) return
-          arr.forEach((d:any) => { if (d && !seen.has(d.id)) { seen.add(d.id); merged.push(d) } })
-        } catch {}
+        try { const raw = localStorage.getItem(`drawings_${tf}`); if (!raw) return; const arr = JSON.parse(raw); if (!Array.isArray(arr)) return; arr.forEach((d:any) => { if (d && !seen.has(d.id)) { seen.add(d.id); merged.push(d) } }) } catch {}
       })
       if (merged.length) localStorage.setItem("drawings_global", JSON.stringify(merged))
       return merged
     } catch { return [] }
   }
-  const saveGlobalDrawings = (list: Drawing[]) => {
-    try { localStorage.setItem("drawings_global", JSON.stringify(list)) } catch {}
-  }
+  const saveGlobalDrawings = (list: Drawing[]) => { try { localStorage.setItem("drawings_global", JSON.stringify(list)) } catch {} }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setTool('cross'); toolRef.current = 'cross'
-        setSelectedId(null); dragRef.current = null; pathPtsRef.current = []
-        setHint('Deselected (Esc).'); setInfo('Deselected — chart is in Pan mode.')
-      }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId != null) {
-        if ((e.target as any)?.tagName === 'INPUT') return
-        deleteSelected()
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd' && selectedId != null) {
-        e.preventDefault(); duplicateSelected()
-      }
+      if (e.key === 'Escape') { setTool('cross'); toolRef.current = 'cross'; setSelectedId(null); dragRef.current = null; pathPtsRef.current = []; setHint('Deselected (Esc).'); setInfo('Deselected — chart is in Pan mode.') }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId != null) { if ((e.target as any)?.tagName === 'INPUT') return; deleteSelected() }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd' && selectedId != null) { e.preventDefault(); duplicateSelected() }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -218,10 +238,7 @@ export default function Home() {
       let p = series.coordinateToPrice(y)
       if (t == null || p == null) return null
       if (magnetRef.current && candlesRef.current.length) {
-        const nearest = candlesRef.current.reduce((best: any, c: any) => {
-          const dt = Math.abs(Number(c.time) - Number(t))
-          return !best || dt < Math.abs(Number(best.time) - Number(t)) ? c : best
-        }, null)
+        const nearest = candlesRef.current.reduce((best: any, c: any) => { const dt = Math.abs(Number(c.time) - Number(t)); return !best || dt < Math.abs(Number(best.time) - Number(t)) ? c : best }, null)
         if (nearest) {
           const candidates = [Number(nearest.open), Number(nearest.high), Number(nearest.low), Number(nearest.close)]
           let bestSnap = p; let bestDist = Infinity
@@ -233,10 +250,7 @@ export default function Home() {
       return { l: Number(t), p }
     } catch { return null }
   }, [])
-  const updateDrawings = (list: Drawing[], save = true) => {
-    drawingsRef.current = list; setDrawings([...list]); setTick(t=>t+1)
-    if (save) saveGlobalDrawings(list)
-  }
+  const updateDrawings = (list: Drawing[], save = true) => { drawingsRef.current = list; setDrawings([...list]); setTick(t=>t+1); if (save) saveGlobalDrawings(list) }
   const getPtFromClient = useCallback((clientX: number, clientY: number): Pt | null => {
     const el = chartRef.current; if (!el) return null
     const rect = el.getBoundingClientRect()
@@ -255,10 +269,7 @@ export default function Home() {
 
   useEffect(() => {
     if (!chartRef.current) return
-    const ro = new ResizeObserver(() => {
-      if (chartObj.current && chartRef.current) chartObj.current.applyOptions({ width: chartRef.current.clientWidth, height: chartRef.current.clientHeight })
-      setTick(t=>t+1)
-    })
+    const ro = new ResizeObserver(() => { if (chartObj.current && chartRef.current) chartObj.current.applyOptions({ width: chartRef.current.clientWidth, height: chartRef.current.clientHeight }); setTick(t=>t+1) })
     ro.observe(chartRef.current)
     const t = setTimeout(()=>setTick(x=>x+1), 80)
     return () => { ro.disconnect(); clearTimeout(t) }
@@ -271,6 +282,9 @@ export default function Home() {
       grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
       width: chartRef.current.clientWidth, height: chartRef.current.clientHeight || 600,
       timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 8 },
+      handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouch: true, vertTouch: true },
+      handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
+      kineticScroll: { mouse: true, touch: true },
     })
     chartObj.current = chart
     const candles = chart.addSeries(CandlestickSeries, { upColor: '#26a69a', downColor: '#ef5350', borderVisible: false, wickUpColor: '#26a69a', wickDownColor: '#ef5350' })
@@ -278,23 +292,17 @@ export default function Home() {
     let formatted: any[] = []
     const INTERVAL_SECONDS:any = { "15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400 }
     const intervalSec = INTERVAL_SECONDS[timeframe] || 3600
-    if (!hasLoadedGlobalRef.current) {
-      const saved = loadGlobalDrawings()
-      drawingsRef.current = saved; setDrawings([...saved])
-      hasLoadedGlobalRef.current = true
-      setInfo(`Loaded ${saved.length} saved drawing(s) — they stay on ALL timeframes.`)
-    }
+    if (!hasLoadedGlobalRef.current) { const saved = loadGlobalDrawings(); drawingsRef.current = saved; setDrawings([...saved]); hasLoadedGlobalRef.current = true; setInfo(`Loaded ${saved.length} saved drawing(s) — they stay on ALL timeframes.`) }
     chart.timeScale().subscribeVisibleLogicalRangeChange(()=>setTick(t=>t+1))
     chart.timeScale().subscribeVisibleTimeRangeChange(()=>setTick(t=>t+1))
     // @ts-ignore
     if (candles.priceScale) candles.priceScale().subscribeVisiblePriceRangeChange?.(()=>setTick(t=>t+1))
     fetch(`${API}/api/zones?interval=${timeframe}`).then(r=>r.json()).then(d=>{
-      setZones(d.zones||[]); setPatterns(d.patterns||[]); setStatus('LIVE')
+      setZones(d.zones||[]); setPatterns(d.patterns||[]); setStatus('LIVE • Bybit Perp')
       if (d.alerts) d.alerts.forEach(pushAlert)
       if (d.candles) {
         formatted = d.candles.map((c:any)=>({ time: Math.floor(new Date(c.time).getTime()/1000) as any, open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
-        candles.setData(formatted)
-        candlesRef.current = formatted
+        candles.setData(formatted); candlesRef.current = formatted
         if (formatted.length) setPrice(formatted[formatted.length-1].close)
         setOrderBlocks(calcOrderBlocks(formatted))
       }
@@ -307,25 +315,8 @@ export default function Home() {
       })
       setTick(t=>t+1)
     }).catch(()=>setStatus('Backend offline'))
-    const ws = new WebSocket(`${WS_URL}/ws/live`)
-    ws.onmessage = (e) => {
-      const data = JSON.parse(e.data); setPrice(data.price); setStatus('LIVE')
-      if (formatted.length) {
-        const last = formatted[formatted.length-1]
-        const nowSec = Math.floor(Date.now()/1000); const candleTime = Math.floor(nowSec/intervalSec)*intervalSec
-        if (candleTime === last.time) {
-          const updated = { ...last, close: data.price, high: Math.max(last.high, data.price), low: Math.min(last.low, data.price) }
-          formatted[formatted.length-1]=updated; candles.update(updated); candlesRef.current = [...formatted]
-          setOrderBlocks(calcOrderBlocks(formatted))
-        } else if (candleTime > last.time) {
-          const nc = { time: candleTime as any, open: data.price, high: data.price, low: data.price, close: data.price }
-          formatted.push(nc); candles.update(nc); candlesRef.current = [...formatted]
-          setOrderBlocks(calcOrderBlocks(formatted))
-          fetch(`${API}/api/zones?interval=${timeframe}`).then(r=>r.json()).then(d=>{ setZones(d.zones||[]); setPatterns(d.patterns||[]); if(d.alerts) d.alerts.forEach(pushAlert) }).catch(()=>{})
-        }
-      }
-    }
-    return () => { ws.close(); chart.remove() }
+    // NOTE: price now comes from Bybit direct WS above, not this backend WS - backend WS removed to stop lag / double updates
+    return () => { chart.remove() }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeframe])
 
@@ -336,122 +327,45 @@ export default function Home() {
       const list = drawingsRef.current.map(d => {
         if (d.id !== drag.drawingId) return d
         const newPts = [...d.pts]
-        if (drag.handleIdx === -1) {
-          const dxL = pt.l - (startPtRef.current?.l || 0); const dxP = pt.p - (startPtRef.current?.p || 0)
-          newPts.forEach((p, i) => { newPts[i] = { l: p.l + dxL, p: p.p + dxP } })
-          startPtRef.current = pt
-        } else {
-          newPts[drag.handleIdx] = pt
-          if ((d.type === 'long' || d.type === 'short') && drag.isNew && drag.handleIdx === 1) {
-            const entry = newPts[0].p; const tp = pt.p; const diff = tp - entry
-            newPts[2] = { l: pt.l, p: entry - diff / 2 }
-          }
-          if (d.type === 'hline') { newPts[0].p = pt.p; newPts[1].p = pt.p }
-        }
+        if (drag.handleIdx === -1) { const dxL = pt.l - (startPtRef.current?.l || 0); const dxP = pt.p - (startPtRef.current?.p || 0); newPts.forEach((p, i) => { newPts[i] = { l: p.l + dxL, p: p.p + dxP } }); startPtRef.current = pt }
+        else { newPts[drag.handleIdx] = pt; if ((d.type === 'long' || d.type === 'short') && drag.isNew && drag.handleIdx === 1) { const entry = newPts[0].p; const tp = pt.p; const diff = tp - entry; newPts[2] = { l: pt.l, p: entry - diff / 2 } } if (d.type === 'hline') { newPts[0].p = pt.p; newPts[1].p = pt.p } }
         return { ...d, pts: newPts }
       })
       updateDrawings(list)
       const cur = list.find(d => d.id === drag.drawingId)
       if (cur) {
-        if (cur.type === 'long' || cur.type === 'short') {
-          const entry = cur.pts[0].p, tp = cur.pts[1].p, sl = cur.pts[2].p
-          const risk = Math.abs(entry - sl); const reward = Math.abs(tp - entry); const rr = risk ? (reward / risk).toFixed(2) : '0'
-          setInfo(`${cur.type === 'long' ? '🟢 LONG' : '🔴 SHORT'} Entry $${Math.round(entry).toLocaleString()} | SL $${Math.round(sl).toLocaleString()} | TP $${Math.round(tp).toLocaleString()} | R:R 1:${rr}`)
-        } else if (cur.type === 'range') {
-          const a = cur.pts[0].p, b = cur.pts[1].p
-          setInfo(`📏 Range: $${Math.round(a).toLocaleString()} → $${Math.round(b).toLocaleString()} (${(((b-a)/a)*100).toFixed(2)}%)`)
-        }
+        if (cur.type === 'long' || cur.type === 'short') { const entry = cur.pts[0].p, tp = cur.pts[1].p, sl = cur.pts[2].p; const risk = Math.abs(entry - sl); const reward = Math.abs(tp - entry); const rr = risk ? (reward / risk).toFixed(2) : '0'; setInfo(`${cur.type === 'long' ? '🟢 LONG' : '🔴 SHORT'} Entry $${Math.round(entry).toLocaleString()} | SL $${Math.round(sl).toLocaleString()} | TP $${Math.round(tp).toLocaleString()} | R:R 1:${rr}`) }
+        else if (cur.type === 'range') { const a = cur.pts[0].p, b = cur.pts[1].p; setInfo(`📏 Range: $${Math.round(a).toLocaleString()} → $${Math.round(b).toLocaleString()} (${(((b-a)/a)*100).toFixed(2)}%)`) }
       }
     }
     const onUp = () => { dragRef.current = null }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
+    window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp)
     return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp) }
   }, [getPtFromClient])
 
-  const deselectAll = () => {
-    setTool('cross'); toolRef.current = 'cross'
-    setSelectedId(null); dragRef.current = null; pathPtsRef.current = []
-    setHint('Deselected.'); setInfo('Deselected — chart is in Pan mode.')
-  }
+  const deselectAll = () => { setTool('cross'); toolRef.current = 'cross'; setSelectedId(null); dragRef.current = null; pathPtsRef.current = []; setHint('Deselected.'); setInfo('Deselected — chart is in Pan mode.') }
   const onOverlayMouseDown = (e: React.MouseEvent) => {
     if (toolRef.current === 'cross') { setSelectedId(null); return }
     const pt = getPtFromClient(e.clientX, e.clientY); if (!pt) return
-    if (toolRef.current === 'path') {
-      pathPtsRef.current = [...pathPtsRef.current, pt]
-      setHint(`Path: ${pathPtsRef.current.length} points - click to add, double-click to finish`)
-      const existing = drawingsRef.current.find(d => d.id === -1)
-      if (existing) { existing.pts = [...pathPtsRef.current]; updateDrawings(drawingsRef.current) }
-      else updateDrawings([...drawingsRef.current, { id: -1, type: 'path', pts: [...pathPtsRef.current], label: 'Path' }])
-      return
-    }
-    startPtRef.current = pt
-    const id = Date.now()
-    let pts: Pt[] = [pt, { ...pt }]
-    if (toolRef.current === 'long' || toolRef.current === 'short') pts = [pt, { ...pt }, { l: pt.l, p: pt.p }]
-    updateDrawings([...drawingsRef.current, { id, type: toolRef.current, pts, label: toolRef.current }])
-    setSelectedId(id)
-    dragRef.current = { drawingId: id, handleIdx: 1, isNew: true }
-    setInfo(`Drawing ${toolRef.current}... keep holding + drag, then release`)
+    if (toolRef.current === 'path') { pathPtsRef.current = [...pathPtsRef.current, pt]; setHint(`Path: ${pathPtsRef.current.length} points - click to add, double-click to finish`); const existing = drawingsRef.current.find(d => d.id === -1); if (existing) { existing.pts = [...pathPtsRef.current]; updateDrawings(drawingsRef.current) } else updateDrawings([...drawingsRef.current, { id: -1, type: 'path', pts: [...pathPtsRef.current], label: 'Path' }]); return }
+    startPtRef.current = pt; const id = Date.now(); let pts: Pt[] = [pt, { ...pt }]; if (toolRef.current === 'long' || toolRef.current === 'short') pts = [pt, { ...pt }, { l: pt.l, p: pt.p }]; updateDrawings([...drawingsRef.current, { id, type: toolRef.current, pts, label: toolRef.current }]); setSelectedId(id); dragRef.current = { drawingId: id, handleIdx: 1, isNew: true }; setInfo(`Drawing ${toolRef.current}... keep holding + drag, then release`)
   }
-  const onOverlayDoubleClick = () => {
-    if (toolRef.current !== 'path') return
-    const list = drawingsRef.current.map(d => d.id === -1 ? { ...d, id: Date.now(), label: 'Path' } : d)
-    updateDrawings(list); pathPtsRef.current = []
-    setHint('Path done.'); deselectAll()
-  }
-  const startDragHandle = (e: React.MouseEvent, drawingId: number, handleIdx: number) => {
-    e.stopPropagation()
-    setSelectedId(drawingId)
-    const pt = getPtFromClient(e.clientX, e.clientY); if (pt) startPtRef.current = pt
-    dragRef.current = { drawingId, handleIdx, isNew: false }
-  }
-  const selectTool = (t: Tool) => {
-    setTool(t); toolRef.current = t; setSelectedId(null); pathPtsRef.current = []
-    if (t==='cross') setHint('Cross: pan / zoom')
-    if (t==='trend') setHint('Trend: PRESS + DRAG - magnet snaps to High/Low')
-    if (t==='hline') setHint('H-Line: PRESS + DRAG')
-    if (t==='fib') setHint('Fib: PRESS + DRAG High to Low')
-    if (t==='long') setHint('Long: PRESS + DRAG Entry to TP, then drag red SL dot')
-    if (t==='short') setHint('Short: PRESS + DRAG Entry to TP, then drag red SL dot')
-    if (t==='range') setHint('Price Range: PRESS + DRAG')
-    if (t==='path') setHint('Path: click points, double-click to finish')
-    if (t==='rect') setHint('Rectangle: PRESS + DRAG')
-  }
-  const deleteSelected = () => {
-    if (selectedId == null) return
-    updateDrawings(drawingsRef.current.filter(d => d.id !== selectedId))
-    setSelectedId(null); setInfo('Deleted')
-  }
-  const duplicateSelected = () => {
-    if (selectedId == null) return
-    const orig = drawingsRef.current.find(d => d.id === selectedId); if (!orig) return
-    const interval = candlesRef.current.length > 1 ? Number(candlesRef.current[1].time) - Number(candlesRef.current[0].time) : 3600
-    const copy: Drawing = { id: Date.now(), type: orig.type, label: orig.label + ' (copy)', pts: orig.pts.map(p => ({ l: p.l + interval * 3, p: p.p })) }
-    updateDrawings([...drawingsRef.current, copy])
-    setSelectedId(copy.id); setInfo(`Duplicated ${orig.type} - drag it to position`)
-  }
-  const clearAllDrawings = () => {
-    updateDrawings([]); setSelectedId(null); setInfo('All drawings cleared (all timeframes)')
-  }
+  const onOverlayDoubleClick = () => { if (toolRef.current !== 'path') return; const list = drawingsRef.current.map(d => d.id === -1 ? { ...d, id: Date.now(), label: 'Path' } : d); updateDrawings(list); pathPtsRef.current = []; setHint('Path done.'); deselectAll() }
+  const startDragHandle = (e: React.MouseEvent, drawingId: number, handleIdx: number) => { e.stopPropagation(); setSelectedId(drawingId); const pt = getPtFromClient(e.clientX, e.clientY); if (pt) startPtRef.current = pt; dragRef.current = { drawingId, handleIdx, isNew: false } }
+  const selectTool = (t: Tool) => { setTool(t); toolRef.current = t; setSelectedId(null); pathPtsRef.current = []; if (t==='cross') setHint('Cross: pan / zoom'); if (t==='trend') setHint('Trend: PRESS + DRAG'); if (t==='hline') setHint('H-Line: PRESS + DRAG'); if (t==='fib') setHint('Fib: PRESS + DRAG High to Low'); if (t==='long') setHint('Long: PRESS + DRAG Entry to TP'); if (t==='short') setHint('Short: PRESS + DRAG Entry to TP'); if (t==='range') setHint('Price Range: PRESS + DRAG'); if (t==='path') setHint('Path: click points, double-click to finish'); if (t==='rect') setHint('Rectangle: PRESS + DRAG') }
+  const deleteSelected = () => { if (selectedId == null) return; updateDrawings(drawingsRef.current.filter(d => d.id !== selectedId)); setSelectedId(null); setInfo('Deleted') }
+  const duplicateSelected = () => { if (selectedId == null) return; const orig = drawingsRef.current.find(d => d.id === selectedId); if (!orig) return; const interval = candlesRef.current.length > 1 ? Number(candlesRef.current[1].time) - Number(candlesRef.current[0].time) : 3600; const copy: Drawing = { id: Date.now(), type: orig.type, label: orig.label + ' (copy)', pts: orig.pts.map(p => ({ l: p.l + interval * 3, p: p.p })) }; updateDrawings([...drawingsRef.current, copy]); setSelectedId(copy.id); setInfo(`Duplicated ${orig.type} - drag it to position`) }
+  const clearAllDrawings = () => { updateDrawings([]); setSelectedId(null); setInfo('All drawings cleared (all timeframes)') }
 
   const renderOrderBlocks = () => {
     if (!showOB) return null
     return orderBlocks.map(ob => {
       const p1 = toXY2({ l: ob.time, p: ob.top })
       const p2 = toXY2({ l: ob.endTime, p: ob.bottom })
-      const y = Math.min(p1.y, p2.y)
-      const h = Math.abs(p2.y - p1.y)
-      const x = p1.x
-      const w = Math.max((p2.x - p1.x), 60)
-      const isBull = ob.type === 'bullish'
-      const color = isBull ? '#22c55e' : '#ef4444'
-      return (
-        <g key={ob.id}>
-          <rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={0.18} stroke={color} strokeWidth={1} strokeDasharray="4 3" />
-          <text x={x+6} y={y+12} fill={color} fontSize={9} fontWeight="bold">{isBull ? 'BULL OB' : 'BEAR OB'}</text>
-        </g>
-      )
+      const y = Math.min(p1.y, p2.y); const h = Math.abs(p2.y - p1.y); const x = p1.x
+      const w = 110
+      const isBull = ob.type === 'bullish'; const color = isBull ? '#22c55e' : '#ef4444'
+      return (<g key={ob.id}><rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={0.18} stroke={color} strokeWidth={1} strokeDasharray="4 3" /><text x={x+6} y={y+12} fill={color} fontSize={9} fontWeight="bold">{isBull ? 'BULL OB' : 'BEAR OB'}</text></g>)
     })
   }
 
@@ -459,69 +373,12 @@ export default function Home() {
     const isSel = d.id === selectedId
     const stroke = isSel ? '#facc15' : d.type==='long' ? '#22c55e' : d.type==='short' ? '#ef4444' : d.type==='fib' ? '#f59e0b' : d.type==='range' ? '#38bdf8' : d.type==='hline' ? '#facc15' : '#a78bfa'
     const ptsXY = d.pts.map(toXY2)
-    if (d.type === 'hline') {
-      const y = ptsXY[0]?.y || 0; const w = chartRef.current?.clientWidth || 800
-      return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}>
-        <line x1={0} y1={y} x2={w-70} y2={y} stroke={stroke} strokeWidth={isSel?2:1} strokeDasharray="6 4" />
-        <circle cx={ptsXY[0]?.x||0} cy={y} r={8} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, 0)} style={{cursor:'grab'}} />
-        <text x={10} y={y-6} fill={stroke} fontSize={11}>H ${Math.round(d.pts[0].p).toLocaleString()}</text>
-      </g>
-    }
-    if (d.type === 'trend' || d.type === 'range') {
-      if (ptsXY.length < 2) return null
-      return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}>
-        <line x1={ptsXY[0].x} y1={ptsXY[0].y} x2={ptsXY[1].x} y2={ptsXY[1].y} stroke={stroke} strokeWidth={isSel?2.5:1.8} strokeDasharray={d.type==='range'?'6 4':undefined} />
-        {ptsXY.map((p,i)=>(<circle key={i} cx={p.x} cy={p.y} r={8} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, i)} style={{cursor:'grab'}} />))}
-        {d.type==='range' && <text x={ptsXY[1].x+8} y={ptsXY[1].y} fill={stroke} fontSize={11}>{(((d.pts[1].p-d.pts[0].p)/d.pts[0].p)*100).toFixed(2)}%</text>}
-      </g>
-    }
-    if (d.type === 'rect') {
-      if (ptsXY.length < 2) return null
-      const x = Math.min(ptsXY[0].x, ptsXY[1].x); const y = Math.min(ptsXY[0].y, ptsXY[1].y); const w = Math.abs(ptsXY[1].x-ptsXY[0].x); const h = Math.abs(ptsXY[1].y-ptsXY[0].y)
-      return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}>
-        <rect x={x} y={y} width={w} height={h} fill={stroke} fillOpacity={0.15} stroke={stroke} strokeWidth={isSel?2:1.5} />
-        {ptsXY.map((p,i)=>(<circle key={i} cx={p.x} cy={p.y} r={8} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, i)} style={{cursor:'grab'}} />))}
-      </g>
-    }
-    if (d.type === 'fib') {
-      if (ptsXY.length < 2) return null
-      const top = Math.min(ptsXY[0].y, ptsXY[1].y); const bottom = Math.max(ptsXY[0].y, ptsXY[1].y)
-      const high = Math.max(d.pts[0].p, d.pts[1].p); const low = Math.min(d.pts[0].p, d.pts[1].p)
-      const levels = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1]; const w = chartRef.current?.clientWidth || 800; const x1 = Math.min(ptsXY[0].x, ptsXY[1].x)
-      return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}>
-        {levels.map(lvl => {
-          const y = bottom - (bottom-top)*lvl; const price = low + (high-low)*lvl
-          return <g key={lvl}><line x1={x1} y1={y} x2={w-70} y2={y} stroke={stroke} strokeWidth={1} strokeDasharray="4 3" opacity={0.8} /><text x={x1+6} y={y-4} fill="#fff" fontSize={10}>{lvl} — ${Math.round(price).toLocaleString()}</text></g>
-        })}
-        {ptsXY.map((p,i)=>(<circle key={i} cx={p.x} cy={p.y} r={8} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, i)} style={{cursor:'grab'}} />))}
-      </g>
-    }
-    if (d.type === 'long' || d.type === 'short') {
-      if (ptsXY.length < 3) return null
-      const entryY = ptsXY[0].y; const tpY = ptsXY[1].y; const slY = ptsXY[2].y
-      const x1 = ptsXY[0].x; const x2 = ptsXY[1].x
-      const entry = d.pts[0].p, tp = d.pts[1].p, sl = d.pts[2].p
-      const risk = Math.abs(entry-sl); const reward = Math.abs(tp-entry); const rr = risk ? (reward/risk).toFixed(2) : '0'
-      const profitTop = Math.min(entryY, tpY); const profitBot = Math.max(entryY, tpY)
-      const lossTop = Math.min(entryY, slY); const lossBot = Math.max(entryY, slY)
-      return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}>
-        <rect x={Math.min(x1,x2)} y={profitTop} width={Math.abs(x2-x1)||80} height={Math.abs(profitBot-profitTop)} fill="#22c55e" fillOpacity={0.25} stroke="#22c55e" strokeWidth={1} />
-        <rect x={Math.min(x1,x2)} y={lossTop} width={Math.abs(x2-x1)||80} height={Math.abs(lossBot-lossTop)} fill="#ef4444" fillOpacity={0.25} stroke="#ef4444" strokeWidth={1} />
-        <line x1={Math.min(x1,x2)} y1={entryY} x2={Math.max(x1,x2)} y2={entryY} stroke="#3b82f6" strokeWidth={1.5} strokeDasharray="4 3" />
-        <text x={Math.min(x1,x2)+6} y={entryY-4} fill="#fff" fontSize={11}>Entry ${Math.round(entry).toLocaleString()} • R:R 1:{rr}</text>
-        <circle cx={ptsXY[0].x} cy={entryY} r={9} fill="#3b82f6" stroke="#fff" strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, 0)} style={{cursor:'grab'}} />
-        <circle cx={ptsXY[1].x} cy={tpY} r={9} fill="#22c55e" stroke="#fff" strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, 1)} style={{cursor:'grab'}} />
-        <circle cx={ptsXY[2].x} cy={slY} r={9} fill="#ef4444" stroke="#fff" strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, 2)} style={{cursor:'grab'}} />
-      </g>
-    }
-    if (d.type === 'path') {
-      if (ptsXY.length < 2) return null
-      const pathD = ptsXY.map((p,i)=>`${i===0?'M':'L'}${p.x},${p.y}`).join(' ')
-      return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}>
-        <path d={pathD} fill="none" stroke={stroke} strokeWidth={2} />
-        {ptsXY.map((p,i)=>(<circle key={i} cx={p.x} cy={p.y} r={7} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, i)} style={{cursor:'grab'}} />))}
-      </g>
-    }
+    if (d.type === 'hline') { const y = ptsXY[0]?.y || 0; const w = chartRef.current?.clientWidth || 800; return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}><line x1={0} y1={y} x2={w-70} y2={y} stroke={stroke} strokeWidth={isSel?2:1} strokeDasharray="6 4" /><circle cx={ptsXY[0]?.x||0} cy={y} r={8} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, 0)} style={{cursor:'grab'}} /><text x={10} y={y-6} fill={stroke} fontSize={11}>H ${Math.round(d.pts[0].p).toLocaleString()}</text></g> }
+    if (d.type === 'trend' || d.type === 'range') { if (ptsXY.length < 2) return null; return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}><line x1={ptsXY[0].x} y1={ptsXY[0].y} x2={ptsXY[1].x} y2={ptsXY[1].y} stroke={stroke} strokeWidth={isSel?2.5:1.8} strokeDasharray={d.type==='range'?'6 4':undefined} />{ptsXY.map((p,i)=>(<circle key={i} cx={p.x} cy={p.y} r={8} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, i)} style={{cursor:'grab'}} />))}{d.type==='range' && <text x={ptsXY[1].x+8} y={ptsXY[1].y} fill={stroke} fontSize={11}>{(((d.pts[1].p-d.pts[0].p)/d.pts[0].p)*100).toFixed(2)}%</text>}</g> }
+    if (d.type === 'rect') { if (ptsXY.length < 2) return null; const x = Math.min(ptsXY[0].x, ptsXY[1].x); const y = Math.min(ptsXY[0].y, ptsXY[1].y); const w = Math.abs(ptsXY[1].x-ptsXY[0].x); const h = Math.abs(ptsXY[1].y-ptsXY[0].y); return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}><rect x={x} y={y} width={w} height={h} fill={stroke} fillOpacity={0.15} stroke={stroke} strokeWidth={isSel?2:1.5} />{ptsXY.map((p,i)=>(<circle key={i} cx={p.x} cy={p.y} r={8} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, i)} style={{cursor:'grab'}} />))}</g> }
+    if (d.type === 'fib') { if (ptsXY.length < 2) return null; const top = Math.min(ptsXY[0].y, ptsXY[1].y); const bottom = Math.max(ptsXY[0].y, ptsXY[1].y); const high = Math.max(d.pts[0].p, d.pts[1].p); const low = Math.min(d.pts[0].p, d.pts[1].p); const levels = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1]; const w = chartRef.current?.clientWidth || 800; const x1 = Math.min(ptsXY[0].x, ptsXY[1].x); return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}>{levels.map(lvl => { const y = bottom - (bottom-top)*lvl; const price = low + (high-low)*lvl; return <g key={lvl}><line x1={x1} y1={y} x2={w-70} y2={y} stroke={stroke} strokeWidth={1} strokeDasharray="4 3" opacity={0.8} /><text x={x1+6} y={y-4} fill="#fff" fontSize={10}>{lvl} — ${Math.round(price).toLocaleString()}</text></g> })}{ptsXY.map((p,i)=>(<circle key={i} cx={p.x} cy={p.y} r={8} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, i)} style={{cursor:'grab'}} />))}</g> }
+    if (d.type === 'long' || d.type === 'short') { if (ptsXY.length < 3) return null; const entryY = ptsXY[0].y; const tpY = ptsXY[1].y; const slY = ptsXY[2].y; const x1 = ptsXY[0].x; const x2 = ptsXY[1].x; const entry = d.pts[0].p, tp = d.pts[1].p, sl = d.pts[2].p; const risk = Math.abs(entry-sl); const reward = Math.abs(tp-entry); const rr = risk ? (reward/risk).toFixed(2) : '0'; const profitTop = Math.min(entryY, tpY); const profitBot = Math.max(entryY, tpY); const lossTop = Math.min(entryY, slY); const lossBot = Math.max(entryY, slY); return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}><rect x={Math.min(x1,x2)} y={profitTop} width={Math.abs(x2-x1)||80} height={Math.abs(profitBot-profitTop)} fill="#22c55e" fillOpacity={0.25} stroke="#22c55e" strokeWidth={1} /><rect x={Math.min(x1,x2)} y={lossTop} width={Math.abs(x2-x1)||80} height={Math.abs(lossBot-lossTop)} fill="#ef4444" fillOpacity={0.25} stroke="#ef4444" strokeWidth={1} /><line x1={Math.min(x1,x2)} y1={entryY} x2={Math.max(x1,x2)} y2={entryY} stroke="#3b82f6" strokeWidth={1.5} strokeDasharray="4 3" /><text x={Math.min(x1,x2)+6} y={entryY-4} fill="#fff" fontSize={11}>Entry ${Math.round(entry).toLocaleString()} • R:R 1:{rr}</text><circle cx={ptsXY[0].x} cy={entryY} r={9} fill="#3b82f6" stroke="#fff" strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, 0)} style={{cursor:'grab'}} /><circle cx={ptsXY[1].x} cy={tpY} r={9} fill="#22c55e" stroke="#fff" strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, 1)} style={{cursor:'grab'}} /><circle cx={ptsXY[2].x} cy={slY} r={9} fill="#ef4444" stroke="#fff" strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, 2)} style={{cursor:'grab'}} /></g> }
+    if (d.type === 'path') { if (ptsXY.length < 2) return null; const pathD = ptsXY.map((p,i)=>`${i===0?'M':'L'}${p.x},${p.y}`).join(' '); return <g key={d.id} onClick={(e)=>{e.stopPropagation(); setSelectedId(d.id)}}><path d={pathD} fill="none" stroke={stroke} strokeWidth={2} />{ptsXY.map((p,i)=>(<circle key={i} cx={p.x} cy={p.y} r={7} fill="#fff" stroke={stroke} strokeWidth={2} onMouseDown={(e)=>startDragHandle(e, d.id, i)} style={{cursor:'grab'}} />))}</g> }
     return null
   }
 
@@ -534,136 +391,93 @@ export default function Home() {
 
   return (
     <div className="h-[100dvh] flex flex-col bg-[#0a0e17] text-white overflow-hidden relative">
-      {/* TOP BAR + TIMEFRAMES - hidden in landscape unless tapped */}
       {(!isLandscape || showLandscapeControls) && (
         <>
           {showTopBar ? (
             <header className="shrink-0 flex justify-between items-center px-3 py-2 border-b border-white/10">
               <h1 className="text-base font-bold truncate">BTC Live ⚡ <span className="text-green-400">${price.toLocaleString()}</span></h1>
               <div className="flex gap-2 items-center">
-                <span className={`w-2 h-2 rounded-full animate-pulse ${status==='LIVE'?'bg-green-500':'bg-yellow-500'}`}></span>
+                <span className={`w-2 h-2 rounded-full animate-pulse ${status.includes('LIVE')?'bg-green-500':'bg-yellow-500'}`}></span>
                 <span className="text-xs">{status}</span>
                 <button onClick={()=>setShowTopBar(false)} className="bg-white/10 w-7 h-7 rounded-full text-xs">v</button>
+                {isLandscape && <button onClick={()=>setShowLandscapeControls(false)} className="bg-red-500 w-7 h-7 rounded-full text-xs font-bold">X</button>}
               </div>
             </header>
           ) : (
             <button onClick={()=>setShowTopBar(true)} className="absolute top-2 left-1/2 -translate-x-1/2 z-30 bg-black/70 border border-white/20 w-7 h-7 rounded-full text-xs">^</button>
           )}
-          <div className="shrink-0 flex gap-1 px-2 py-1.5 overflow-x-auto">
+          <div className="shrink-0 flex gap-1 px-2 py-1.5 overflow-x-auto items-center">
             {TIMEFRAMES.map(tf=>(<button key={tf} onClick={()=>setTimeframe(tf)} className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-bold ${timeframe===tf?"bg-orange-500 text-black":"bg-white/10 text-white/70"}`}>{tf.toUpperCase()}</button>))}
             <button onClick={()=>setMagnet(!magnet)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${magnet?'bg-orange-500 text-black':'bg-white/10'}`}>🧲 {magnet?'ON':'OFF'}</button>
-            <button onClick={()=>setShowOB(!showOB)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${showOB?'bg-green-600':'bg-white/10'}`}>OB {showOB?'ON':'OFF'}</button>
+            {/* OB DOT TOGGLE - tap dot to show/hide */}
+            <button onClick={()=>setShowOB(!showOB)} className="shrink-0 px-2 py-1.5 rounded-full font-bold text-xs bg-white/10 flex items-center gap-1.5">
+              <span className={`w-2.5 h-2.5 rounded-full ${showOB ? 'bg-green-500 shadow-[0_0_6px_#22c55e]' : 'bg-gray-500'}`}></span> OB
+            </button>
             <button onClick={()=>{ if(document.fullscreenElement) document.exitFullscreen(); else (document.documentElement as any).requestFullscreen?.() }} className="shrink-0 px-3 py-1.5 rounded-full font-bold text-xs bg-white/10">⛶ Fullscreen</button>
             <span className="text-xs text-white/50 self-center ml-1 whitespace-nowrap">Drawings: {drawings.length} • Global</span>
           </div>
         </>
       )}
-
-      {/* In landscape, tap to show controls */}
       {isLandscape && !showLandscapeControls && (
-        <button onClick={()=>setShowLandscapeControls(true)} className="absolute top-2 right-2 z-40 bg-black/70 border border-white/20 rounded-full w-9 h-9 text-sm">⋯</button>
+        <button onClick={(e)=>{e.stopPropagation(); setShowLandscapeControls(true)}} className="absolute top-2 right-2 z-40 bg-black/80 border border-white/30 rounded-full w-10 h-10 text-base">⋯</button>
       )}
-
       <div className="flex-1 flex gap-2 px-2 pb-2 min-h-0">
         {(!isLandscape || showLandscapeControls) && (showDrawPanel ? (
           <div className="w-[260px] shrink-0 bg-[#1a1a1a] rounded-xl p-3 overflow-y-auto">
             <div className="flex justify-between items-center mb-3"><h2 className="font-bold text-lg">Drawings</h2><button onClick={()=>setShowDrawPanel(false)} className="text-xs bg-white/10 px-2 py-1 rounded">◀ Hide</button></div>
             {DRAW_GROUPS.map(g=>(
-              <div key={g.title} className="mb-4">
-                <p className="text-[11px] tracking-wider text-gray-400 font-bold mb-2">{g.title}</p>
-                <div className="grid grid-cols-2 gap-2">
-                  {g.items.map((it:any)=>(
-                    <button key={it.id} onClick={()=>selectTool(it.id)} className={`rounded-xl p-3 text-center relative ${tool===it.id?'bg-orange-500 text-black':'bg-[#2a2a2a] hover:bg-[#333]'}`}>
-                      <div className="text-2xl">{it.icon}</div>
-                      <div className="text-xs mt-1 leading-tight">{it.label}</div>
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <div key={g.title} className="mb-4"><p className="text-[11px] tracking-wider text-gray-400 font-bold mb-2">{g.title}</p><div className="grid grid-cols-2 gap-2">{g.items.map((it:any)=>(<button key={it.id} onClick={()=>selectTool(it.id)} className={`rounded-xl p-3 text-center relative ${tool===it.id?'bg-orange-500 text-black':'bg-[#2a2a2a] hover:bg-[#333]'}`}><div className="text-2xl">{it.icon}</div><div className="text-xs mt-1 leading-tight">{it.label}</div></button>))}</div></div>
             ))}
             <button onClick={()=>selectTool('cross')} className="w-full bg-white/10 rounded-lg py-2 text-sm">✚ Cross / Pan</button>
             <button onClick={deselectAll} className="w-full bg-orange-500 text-black rounded-lg py-2 text-sm mt-2 font-bold">✕ Deselect (Esc)</button>
-            {selectedId != null && (
-              <>
-                <button onClick={duplicateSelected} className="w-full bg-blue-500 rounded-lg py-2 text-sm mt-2 font-bold">⧉ Duplicate Selected</button>
-                <button onClick={deleteSelected} className="w-full bg-red-500 rounded-lg py-2 text-sm mt-2 font-bold">🗑️ Delete Selected</button>
-              </>
-            )}
+            {selectedId != null && (<><button onClick={duplicateSelected} className="w-full bg-blue-500 rounded-lg py-2 text-sm mt-2 font-bold">⧉ Duplicate Selected</button><button onClick={deleteSelected} className="w-full bg-red-500 rounded-lg py-2 text-sm mt-2 font-bold">🗑️ Delete Selected</button></>)}
             <button onClick={clearAllDrawings} className="w-full bg-white/10 rounded-lg py-2 text-sm mt-2">🗑️ Clear All</button>
           </div>
         ) : (
           <button onClick={()=>setShowDrawPanel(true)} className="bg-[#1a1a1a] rounded-xl px-2 py-4 h-fit sticky top-4 text-xs font-bold shrink-0">▶<br/>D<br/>R<br/>A<br/>W</button>
         ))}
-
         <div className="flex-1 flex flex-col min-w-0 bg-[#111827] rounded-xl overflow-hidden relative">
           <div className="flex-1 relative min-h-0">
-            <div ref={chartRef} className="absolute inset-0" onClick={()=>{ if (tool==='cross') setSelectedId(null) }} />
-            <svg className="absolute inset-0 w-full h-full" style={{ pointerEvents: tool === 'cross' ? 'none' : 'auto', touchAction: 'none', zIndex: 10 }} onMouseDown={onOverlayMouseDown} onDoubleClick={onOverlayDoubleClick}>
-              <rect x={0} y={0} width="100%" height="100%" fill="transparent" />
-              {renderOrderBlocks()}
-              {drawings.map(renderDrawing)}
-            </svg>
-            {tool === 'cross' && (
+            <div ref={chartRef} className="absolute inset-0" />
+            {tool !== 'cross' ? (
+              <svg className="absolute inset-0 w-full h-full" style={{ touchAction: 'none', zIndex: 10 }} onMouseDown={onOverlayMouseDown} onDoubleClick={onOverlayDoubleClick}>
+                <rect x={0} y={0} width="100%" height="100%" fill="transparent" />
+                {renderOrderBlocks()}
+                {drawings.map(renderDrawing)}
+              </svg>
+            ) : (
               <svg className="absolute inset-0 w-full h-full pointer-events-none" style={{zIndex: 11}}>
                 <g style={{ pointerEvents: 'auto' }}>{renderOrderBlocks()}{drawings.map(renderDrawing)}</g>
               </svg>
             )}
-
-            {/* SMALL FORECAST PILL - hide in landscape unless controls shown, to give max space */}
             {(!isLandscape || showLandscapeControls) && (
               <div className="absolute top-2 left-2 z-20">
-                <button onClick={()=>setShowForecast(!showForecast)} className="bg-black/80 border border-white/20 backdrop-blur rounded-full px-3 py-1.5 text-xs font-bold flex gap-1 items-center">
-                  <span className="text-green-400">▲</span> BTC Bullish 58% <span>{showForecast?'▲':'▼'}</span>
-                </button>
-                {showForecast && (
-                  <div className="mt-1 bg-black/90 border border-white/20 rounded-xl p-3 w-[190px] text-xs">
-                    <p className="font-bold mb-2">24H Forecast</p>
-                    {forecast.map(f=>(<div key={f.horizon} className="flex justify-between py-1 border-b border-white/10"><span>{f.horizon}</span><span className={f.trend==='UP'?'text-green-400':'text-red-400'}>{f.trend}</span><span>{f.conf}%</span></div>))}
-                    <p className="text-white/50 mt-2">{info}</p>
-                  </div>
-                )}
+                <button onClick={()=>setShowForecast(!showForecast)} className="bg-black/80 border border-white/20 backdrop-blur rounded-full px-3 py-1.5 text-xs font-bold flex gap-1 items-center"><span className="text-green-400">▲</span> BTC Bullish 58% <span>{showForecast?'▲':'▼'}</span></button>
+                {showForecast && (<div className="mt-1 bg-black/90 border border-white/20 rounded-xl p-3 w-[190px] text-xs"><p className="font-bold mb-2">24H Forecast</p>{forecast.map(f=>(<div key={f.horizon} className="flex justify-between py-1 border-b border-white/10"><span>{f.horizon}</span><span className={f.trend==='UP'?'text-green-400':'text-red-400'}>{f.trend}</span><span>{f.conf}%</span></div>))}<p className="text-white/50 mt-2">{info}</p></div>)}
               </div>
             )}
-
             {!isLandscape && <div className="absolute bottom-2 left-2 z-20 bg-black/70 rounded-full px-3 py-1 text-[11px] max-w-[80%] truncate">{tool.toUpperCase()} — {hint || 'Pan / Zoom'} • {info}</div>}
           </div>
         </div>
-
         {(!isLandscape || showLandscapeControls) && (showRight ? (
           <div className="w-[320px] shrink-0 flex flex-col gap-4 overflow-y-auto">
             <button onClick={()=>setShowRight(false)} className="self-end bg-white/10 px-2 py-1 rounded text-xs">Hide Panel ▶</button>
             <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-2">Order Blocks</h2>
-              <label className="flex justify-between text-sm py-1"><span>Bullish + Bearish</span><button onClick={()=>setShowOB(!showOB)} className={`px-3 py-1 rounded-full text-xs font-bold ${showOB?'bg-green-600':'bg-white/10'}`}>{showOB?'ON':'OFF'}</button></label>
-              <p className="text-xs text-gray-400">Showing {orderBlocks.length} fresh OBs. Green = bounce up, Red = reject down.</p>
+              <label className="flex justify-between text-sm py-1"><span>Show OB</span>
+                <button onClick={()=>setShowOB(!showOB)} className="flex items-center gap-2"><span className={`w-3 h-3 rounded-full ${showOB ? 'bg-green-500 shadow-[0_0_6px_#22c55e]' : 'bg-gray-500'}`}></span><span className="text-xs">{showOB?'ON':'OFF'}</span></button>
+              </label>
+              <p className="text-xs text-gray-400">Tap dot to show. Showing {showOB ? orderBlocks.length : 0} fresh OBs.</p>
             </div>
-            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">📊 Patterns ({timeframe})</h2>
-              {patterns.length===0 && <p className="text-sm text-gray-400">No strong pattern yet.</p>}
-              {patterns.map((p:any,i:number)=>(<div key={i} className="flex justify-between py-1 border-b border-gray-800 text-sm"><span>{p.name} — Tier {p.tier}</span><span className={p.dir==='bullish'?'text-green-400':p.dir==='bearish'?'text-red-400':'text-gray-300'}>{p.dir} • ${Math.round(p.price).toLocaleString()}</span></div>))}
-            </div>
-            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">🔔 Alert History</h2>
-              {history.length===0 && <p className="text-sm text-gray-400">No alerts yet.</p>}
-              {history.map((h:any,i:number)=>(<div key={i} className="flex justify-between py-2 border-b border-gray-800 text-sm"><span>{h.time} • {h.tf} • {h.type}</span><span className={h.dir==='bullish'?'text-green-400':'text-red-400'}>${Math.round(h.price).toLocaleString()} • {h.confidence}</span></div>))}
-            </div>
-            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">📰 Live News</h2>
-              {news.length===0 && <p className="text-sm text-gray-400">Loading...</p>}
-              {news.map((n:any,i:number)=>(<a key={i} href={n.link} target="_blank" className="block py-2 border-b border-gray-800"><p className="text-sm font-medium">{n.title}</p><p className="text-xs text-gray-400">{n.source} • {n.sentiment}</p></a>))}
-            </div>
+            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">📊 Patterns ({timeframe})</h2>{patterns.length===0 && <p className="text-sm text-gray-400">No strong pattern yet.</p>}{patterns.map((p:any,i:number)=>(<div key={i} className="flex justify-between py-1 border-b border-gray-800 text-sm"><span>{p.name} — Tier {p.tier}</span><span className={p.dir==='bullish'?'text-green-400':p.dir==='bearish'?'text-red-400':'text-gray-300'}>{p.dir} • ${Math.round(p.price).toLocaleString()}</span></div>))}</div>
+            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">🔔 Alert History</h2>{history.length===0 && <p className="text-sm text-gray-400">No alerts yet.</p>}{history.map((h:any,i:number)=>(<div key={i} className="flex justify-between py-2 border-b border-gray-800 text-sm"><span>{h.time} • {h.tf} • {h.type}</span><span className={h.dir==='bullish'?'text-green-400':'text-red-400'}>${Math.round(h.price).toLocaleString()} • {h.confidence}</span></div>))}</div>
+            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">📰 Live News</h2>{news.length===0 && <p className="text-sm text-gray-400">Loading...</p>}{news.map((n:any,i:number)=>(<a key={i} href={n.link} target="_blank" className="block py-2 border-b border-gray-800"><p className="text-sm font-medium">{n.title}</p><p className="text-xs text-gray-400">{n.source} • {n.sentiment}</p></a>))}</div>
           </div>
         ) : (
           <button onClick={()=>setShowRight(true)} className="bg-[#111827] rounded-xl px-2 py-4 h-fit sticky top-4 text-xs font-bold shrink-0">◀<br/>P<br/>A<br/>N<br/>E<br/>L</button>
         ))}
       </div>
-
-      {/* Bottom events - hidden in landscape */}
       {showBottom ? (
-        <div className="shrink-0 bg-[#111827] mx-2 mb-2 rounded-xl p-3 max-h-[30vh] overflow-y-auto">
-          <div className="flex justify-between items-center"><h2 className="font-bold">📅 News For The Week</h2><button onClick={()=>setShowBottom(false)} className="bg-white/10 px-2 py-1 rounded text-xs">Hide ▲</button></div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">
-          {events.map((e:any,i:number)=>(
-            <div key={i} className="py-2 border-b border-gray-800 text-sm"><div className="flex justify-between"><span className="font-bold">{e.day} {e.time} • {e.currency}</span><span className={e.impact==='HIGH'?'text-red-400':'text-yellow-400'}>{e.impact}</span></div><p className="mt-1">{e.name}</p></div>
-          ))}
-          </div>
-        </div>
+        <div className="shrink-0 bg-[#111827] mx-2 mb-2 rounded-xl p-3 max-h-[30vh] overflow-y-auto"><div className="flex justify-between items-center"><h2 className="font-bold">📅 News For The Week</h2><button onClick={()=>setShowBottom(false)} className="bg-white/10 px-2 py-1 rounded text-xs">Hide ▲</button></div><div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">{events.map((e:any,i:number)=>(<div key={i} className="py-2 border-b border-gray-800 text-sm"><div className="flex justify-between"><span className="font-bold">{e.day} {e.time} • {e.currency}</span><span className={e.impact==='HIGH'?'text-red-400':'text-yellow-400'}>{e.impact}</span></div><p className="mt-1">{e.name}</p></div>))}</div></div>
       ) : !isLandscape ? (
         <button onClick={()=>setShowBottom(true)} className="shrink-0 mx-2 mb-2 bg-[#111827] rounded-xl p-2 text-xs font-bold">Show Events This Week ▼</button>
       ) : null}
