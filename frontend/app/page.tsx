@@ -24,7 +24,7 @@ export default function Home() {
   const priceRef = useRef(0)
   const lastWsAtRef = useRef(0)
   const [showRight, setShowRight] = useState(false)
-  const [showBottom, setShowBottom] = useState(true)
+  const [showBottom, setShowBottom] = useState(false)
   const [showDrawPanel, setShowDrawPanel] = useState(false)
   const [tool, setTool] = useState<Tool>('cross')
   const toolRef = useRef<Tool>('cross')
@@ -43,7 +43,7 @@ export default function Home() {
   const hasLoadedGlobalRef = useRef(false)
   const [showTopBar, setShowTopBar] = useState(true)
   const [showForecast, setShowForecast] = useState(false)
-  const [showOB, setShowOB] = useState(true)
+  const [showOB, setShowOB] = useState(false)
   const [orderBlocks, setOrderBlocks] = useState<OB[]>([])
   const [isLandscape, setIsLandscape] = useState(false)
   const [showLandscapeControls, setShowLandscapeControls] = useState(false)
@@ -59,126 +59,139 @@ export default function Home() {
     { horizon: '24h', trend: 'UP', conf: 58 },
   ])
 
+  // OB FILTERED: Only most significant, fresh, unmitigated OBs - max 1 Bull + 1 Bear
   const calcOrderBlocks = useCallback((candles: any[]) => {
-    if (candles.length < 10) return []
-    const obs: OB[] = []
-    for (let i = 2; i < candles.length - 3; i++) {
-      const c = candles[i]
-      const isDown = c.close < c.open
-      const isUp = c.close > c.open
-      const bodyTop = Math.max(c.open, c.close)
-      const bodyBottom = Math.min(c.open, c.close)
-      if (isDown) {
-        const move = (candles[i+3].close - c.low) / c.low
-        if (move > 0.015) obs.push({ id: i, type: 'bullish', top: bodyTop, bottom: bodyBottom, time: c.time, endTime: candles[candles.length-1].time })
-      }
-      if (isUp) {
-        const move = (c.high - candles[i+3].close) / c.high
-        if (move > 0.015) obs.push({ id: 10000+i, type: 'bearish', top: bodyTop, bottom: bodyBottom, time: c.time, endTime: candles[candles.length-1].time })
-      }
-    }
-    const lastPrice = candles[candles.length-1].close
-    const fresh = obs.filter(o => {
-      if (o.type === 'bullish') return lastPrice > o.bottom
-      return lastPrice < o.top
-    })
-    const lastTime = candles[candles.length-1].time
+    if (candles.length < 15) return []
+    const lastPrice = candles[candles.length - 1].close
+    const lastTime = candles[candles.length - 1].time
     const interval = candles.length > 1 ? Number(candles[1].time) - Number(candles[0].time) : 3600
     const cutoff = lastTime - interval * 60
-    const bullishBelow = fresh.filter(o => o.type === 'bullish' && o.time >= cutoff && lastPrice > o.bottom).sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,3)
-    const bearishAbove = fresh.filter(o => o.type === 'bearish' && o.time >= cutoff && lastPrice < o.top).sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,3)
-    return [...bullishBelow, ...bearishAbove]
-  }, [])
+    type ScoredOB = OB & { disp: number }
+    const candidates: ScoredOB[] = []
 
-  const applyLivePrice = useCallback((p: number, label: string) => {
-    if (!p || !isFinite(p)) return
-    priceRef.current = p
-    lastWsAtRef.current = Date.now()
-    setPrice(p)
-    setStatus(label)
-    const series = candleRef.current
-    const candles = candlesRef.current
-    if (series && candles.length) {
-      const last = candles[candles.length - 1]
-      const INTERVAL_SECONDS:any = { "15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400 }
-      const intervalSec = INTERVAL_SECONDS[timeframe] || 3600
-      const nowSec = Math.floor(Date.now()/1000)
-      const candleTime = Math.floor(nowSec/intervalSec)*intervalSec
-      if (candleTime === last.time) {
-        const updated = { ...last, close: p, high: Math.max(last.high, p), low: Math.min(last.low, p) }
-        candles[candles.length-1] = updated
-        series.update(updated)
-        candlesRef.current = [...candles]
-        setOrderBlocks(calcOrderBlocks(candles))
-      } else if (candleTime > last.time) {
-        const nc = { time: candleTime as any, open: p, high: p, low: p, close: p }
-        candles.push(nc)
-        series.update(nc)
-        candlesRef.current = [...candles]
-        setOrderBlocks(calcOrderBlocks(candles))
+    for (let i = 2; i < candles.length - 3; i++) {
+      const c = candles[i]
+      const bodyPct = Math.abs(c.close - c.open) / c.open
+      if (bodyPct < 0.002) continue // OB candle must be real, not a tiny doji
+      const bodyTop = Math.max(c.open, c.close)
+      const bodyBottom = Math.min(c.open, c.close)
+      const isDown = c.close < c.open
+      const isUp = c.close > c.open
+      if (c.time < cutoff) continue
+
+      if (isDown) {
+        const disp = (candles[i + 3].close - c.low) / c.low
+        if (disp < 0.02) continue // must pump 2%+ fast
+        candidates.push({ id: i, type: 'bullish', top: bodyTop, bottom: bodyBottom, time: c.time, endTime: lastTime, disp })
+      }
+      if (isUp) {
+        const disp = (c.high - candles[i + 3].close) / c.high
+        if (disp < 0.02) continue // must dump 2%+ fast
+        candidates.push({ id: 10000 + i, type: 'bearish', top: bodyTop, bottom: bodyBottom, time: c.time, endTime: lastTime, disp })
       }
     }
-  }, [timeframe, calcOrderBlocks])
 
-  // FIX PRICE: Bybit Perp direct, fallback to Binance Perp if Bybit blocked / hangs
+    // Fresh + Unmitigated: after displacement (i+4 onwards), price must NEVER close through it or touch it
+    const valid = candidates.filter(o => {
+      const idx = candles.findIndex((c: any) => Number(c.time) === Number(o.time))
+      if (idx === -1) return false
+      for (let j = idx + 4; j < candles.length; j++) {
+        const c = candles[j]
+        if (o.type === 'bullish') {
+          if (c.close < o.bottom) return false // broken - buyers lost
+          if (c.low <= o.top) return false // already touched - not fresh
+        } else {
+          if (c.close > o.top) return false // broken - sellers lost
+          if (c.high >= o.bottom) return false // already touched - not fresh
+        }
+      }
+      return true
+    })
+
+    // Most significant = strongest displacement, then closest to price
+    const pickBest = (type: 'bullish' | 'bearish') => {
+      const list = valid.filter(o => o.type === type)
+      if (!list.length) return null
+      if (type === 'bullish') {
+        const below = list.filter(o => lastPrice > o.bottom)
+        if (!below.length) return null
+        return below.sort((a, b) => (b.disp - a.disp) || (Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)))[0]
+      } else {
+        const above = list.filter(o => lastPrice < o.top)
+        if (!above.length) return null
+        return above.sort((a, b) => (b.disp - a.disp) || (Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)))[0]
+      }
+    }
+
+    const bestBull = pickBest('bullish')
+    const bestBear = pickBest('bearish')
+    const out: OB[] = []
+    if (bestBull) out.push({ id: bestBull.id, type: bestBull.type, top: bestBull.top, bottom: bestBull.bottom, time: bestBull.time, endTime: bestBull.endTime })
+    if (bestBear) out.push({ id: bestBear.id, type: bestBear.type, top: bestBear.top, bottom: bestBear.bottom, time: bestBear.time, endTime: bestBear.endTime })
+    return out
+  }, [])
+
+  // PRICE: Bybit PERP ONLY - BTCUSDT linear, same as Bybit trading app. No Binance, No Spot.
   useEffect(() => {
     let ws: WebSocket | null = null
     let retry: any = null
-    let fallbackTimer: any = null
-    let pollTimer: any = null
-    let useBinance = false
+    let poll: any = null
     let stopped = false
+    const applyPrice = (p: number) => {
+      if (!p || !isFinite(p)) return
+      lastWsAtRef.current = Date.now()
+      priceRef.current = p
+      setPrice(p)
+      setStatus('LIVE • Bybit Perp')
+      const series = candleRef.current
+      const candles = candlesRef.current
+      if (series && candles.length) {
+        const last = candles[candles.length - 1]
+        const INTERVAL_SECONDS:any = { "15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400 }
+        const intervalSec = INTERVAL_SECONDS[timeframe] || 3600
+        const candleTime = Math.floor(Math.floor(Date.now()/1000)/intervalSec)*intervalSec
+        if (candleTime === last.time) {
+          const updated = { ...last, close: p, high: Math.max(last.high, p), low: Math.min(last.low, p) }
+          candles[candles.length-1] = updated
+          series.update(updated)
+        } else if (candleTime > last.time) {
+          const nc = { time: candleTime as any, open: p, high: p, low: p, close: p }
+          candles.push(nc)
+          series.update(nc)
+          candlesRef.current = [...candles]
+          setOrderBlocks(calcOrderBlocks(candles))
+        }
+      }
+    }
     const connect = () => {
       if (stopped) return
       try {
-        if (!useBinance) {
-          ws = new WebSocket('wss://stream.bybit.com/v5/public/linear')
-          ws.onopen = () => { try { ws?.send(JSON.stringify({ op: 'subscribe', args: ['tickers.BTCUSDT'] })) } catch {} }
-        } else {
-          ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@ticker')
-        }
+        ws = new WebSocket('wss://stream.bybit.com/v5/public/linear')
+        ws.onopen = () => { try { ws?.send(JSON.stringify({ op: 'subscribe', args: ['tickers.BTCUSDT'] })) } catch {} }
         ws.onmessage = (e) => {
           try {
             const d = JSON.parse(e.data)
-            let p = 0
-            if (!useBinance) p = Number(d?.data?.lastPrice)
-            else p = Number(d?.c)
-            if (!p) return
-            applyLivePrice(p, useBinance ? 'LIVE • Binance Perp' : 'LIVE • Bybit Perp')
+            const p = Number(d?.data?.lastPrice)
+            if (p) applyPrice(p)
           } catch {}
         }
-        ws.onclose = () => {
-          if (stopped) return
-          if (!useBinance) { useBinance = true; retry = setTimeout(connect, 500) }
-          else retry = setTimeout(connect, 3000)
-        }
+        ws.onclose = () => { if (!stopped) retry = setTimeout(connect, 1000) }
         ws.onerror = () => { try { ws?.close() } catch {} }
-        // If Bybit connects but never sends data (blocked in NG), force Binance
-        if (fallbackTimer) clearTimeout(fallbackTimer)
-        fallbackTimer = setTimeout(() => {
-          if (stopped) return
-          if (Date.now() - lastWsAtRef.current > 4000 && !useBinance) {
-            useBinance = true
-            try { ws?.close() } catch {}
-            connect()
-          }
-        }, 4500)
       } catch {}
     }
     connect()
-    // REST backup: if WS is silent for 5s, poll Binance so price never looks frozen
-    pollTimer = setInterval(async () => {
+    poll = setInterval(async () => {
       if (stopped) return
-      if (Date.now() - lastWsAtRef.current < 5000) return
+      if (Date.now() - lastWsAtRef.current < 2000) return
       try {
-        const r = await fetch('https://fapi.binance.com/fapi/v1/ticker/price?symbol=BTCUSDT')
+        const r = await fetch('https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT')
         const d = await r.json()
-        const p = Number(d?.price)
-        if (p) applyLivePrice(p, 'LIVE • Binance Perp (poll)')
+        const p = Number(d?.result?.list?.[0]?.lastPrice)
+        if (p) applyPrice(p)
       } catch {}
-    }, 3000)
-    return () => { stopped = true; if (retry) clearTimeout(retry); if (fallbackTimer) clearTimeout(fallbackTimer); if (pollTimer) clearInterval(pollTimer); try { ws?.close() } catch {} }
-  }, [applyLivePrice])
+    }, 1000)
+    return () => { stopped = true; if (retry) clearTimeout(retry); if (poll) clearInterval(poll); try { ws?.close() } catch {} }
+  }, [timeframe, calcOrderBlocks])
 
   useEffect(() => {
     const check = () => setIsLandscape(window.innerWidth > window.innerHeight)
@@ -409,10 +422,13 @@ export default function Home() {
   const renderOrderBlocks = () => {
     if (!showOB) return null
     return orderBlocks.map(ob => {
-      const p1 = toXY2({ l: ob.time, p: ob.top })
-      const p2 = toXY2({ l: ob.endTime, p: ob.bottom })
-      const y = Math.min(p1.y, p2.y); const h = Math.max(8, Math.abs(p2.y - p1.y)); const x = p1.x
-      const w = 110
+      const pTop = toXY2({ l: ob.time, p: ob.top })
+      const pBot = toXY2({ l: ob.time, p: ob.bottom })
+      const pEnd = toXY2({ l: ob.endTime, p: ob.top })
+      const x = pTop.x
+      const w = Math.max(40, pEnd.x - pTop.x)
+      const y = Math.min(pTop.y, pBot.y)
+      const h = Math.max(8, Math.abs(pBot.y - pTop.y))
       const isBull = ob.type === 'bullish'; const color = isBull ? '#22c55e' : '#ef4444'
       const isSel = selectedId === ob.id
       return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={isSel ? 0.35 : 0.18} stroke={color} strokeWidth={isSel ? 2 : 1} strokeDasharray="4 3" /><text x={x+6} y={y+12} fill={color} fontSize={9} fontWeight="bold">{isBull ? 'BULL OB' : 'BEAR OB'}</text><text x={x+6} y={y+h-4} fill={color} fontSize={8}>${Math.round(ob.bottom).toLocaleString()}</text></g>)
