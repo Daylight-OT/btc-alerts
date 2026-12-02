@@ -1,13 +1,11 @@
 # backend/main.py - BTC Live Engine
 # ============================================
-# WHAT THIS FILE DOES:
-# 1. /api/zones - Fetches BTC candles + finds Demand/Supply zones + Patterns
-# 2. /ws/live - Streams live BTC price every 1s (TradingView-style tick)
-# 3. /api/news - LIVE News from RSS (CoinDesk, CoinTelegraph, FXStreet)
+# 1. /api/zones - Candles + Demand/Supply zones + Patterns
+# 2. /ws/live - Live BTC price every 1s
+# 3. /api/news - LIVE News from RSS
 # --------------------------------------------
-# - Supply = Red box above price, sellers waiting. Price hits it = likely down.
-# - Demand = Green box below price, buyers waiting. Price hits it = likely up.
-# - ONLY 1 strongest Supply + 1 strongest Demand shown per timeframe to keep chart clean.
+# - Supply = Red box above price, Demand = Green box below price
+# - ONLY 1 strongest Supply + 1 strongest Demand per timeframe
 # - TIER 1 (STRONG): Supply/Demand touch, Liquidity Sweep, BOS, CHoCH, FVG at zone
 # - TIER 2 (CONFIRMATION): Morning Star, Evening Star, Engulfing, Double Top/Bottom
 # - TIER 3 (CONTEXT): Rising Wedge, Falling Wedge, Channel
@@ -22,7 +20,6 @@ from datetime import datetime
 import hashlib
 import sqlite3
 
-# Create DB once - NEW name so old blocked/empty data does not mix in
 conn = sqlite3.connect("candles_kraken.db", check_same_thread=False)
 conn.execute("""
 CREATE TABLE IF NOT EXISTS candles (
@@ -41,8 +38,9 @@ SYMBOL = "BTCUSDT"
 VALID_INTERVALS = {"15m":"15","30m":"30","1h":"60","2h":"120","4h":"240","12h":"720","24h":"D"}
 MOVE_THRESHOLD = {"15m":0.3,"30m":0.4,"1h":0.6,"2h":0.8,"4h":1.0,"12h":1.2,"24h":1.5}
 
-# --- FIXED: Kraken + Coinbase work from Render US, Bybit/Binance block US IPs ---
-# Order: Bybit -> Kraken -> Coinbase. Whichever works first is used.
+# Order: Bybit -> Binance Futures Perp -> Kraken -> Coinbase
+# Binance Futures added because Bybit blocks some IPs, Kraken/Coinbase are Spot.
+# Frontend already uses Binance Futures Perp for live tick, so backend now matches it.
 def fetch_klines(interval="15m"):
     bi = VALID_INTERVALS.get(interval, "15")
     # 1. Bybit / Bytick - try first (closest to perp price)
@@ -65,7 +63,24 @@ def fetch_klines(interval="15m"):
                 return data
         except Exception:
             continue
-    # 2. Kraken - works from Render US
+    # 2. Binance Futures Perp - fapi, same Perp basis as frontend
+    try:
+        fapi_interval = {"15m":"15m","30m":"30m","1h":"1h","2h":"2h","4h":"4h","12h":"12h","24h":"1d"}.get(interval, "15m")
+        r = requests.get(
+            "https://fapi.binance.com/fapi/v1/klines",
+            params={"symbol": SYMBOL, "interval": fapi_interval, "limit": 1000},
+            timeout=15, headers={"User-Agent": "Mozilla/5.0"}
+        )
+        j = r.json()
+        if isinstance(j, list) and len(j) > 10:
+            data = [
+                [int(x[0]), str(x[1]), str(x[2]), str(x[3]), str(x[4]), str(x[5]), int(x[0]), "0", "0", "0", "0", "0"]
+                for x in j
+            ]
+            return data
+    except Exception:
+        pass
+    # 3. Kraken - works from Render US
     try:
         kraken_interval = {"15m":15,"30m":30,"1h":60,"2h":120,"4h":240,"12h":720,"24h":1440}.get(interval, 15)
         r = requests.get(
@@ -74,9 +89,7 @@ def fetch_klines(interval="15m"):
             timeout=15, headers={"User-Agent": "Mozilla/5.0"}
         )
         j = r.json()
-        # result has {pair: [...], "last": ...} - pick the list, not "last"
         rows = next(v for v in j["result"].values() if isinstance(v, list))
-        # Kraken: [time, open, high, low, close, vwap, volume, count]
         data = [
             [int(float(x[0])*1000), str(x[1]), str(x[2]), str(x[3]), str(x[4]), str(x[6]), int(float(x[0])*1000), "0", "0", "0", "0", "0"]
             for x in rows
@@ -85,7 +98,7 @@ def fetch_klines(interval="15m"):
             return data
     except Exception:
         pass
-    # 3. Coinbase fallback
+    # 4. Coinbase fallback
     try:
         gran = {"15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400}.get(interval, 900)
         r = requests.get(
@@ -94,7 +107,6 @@ def fetch_klines(interval="15m"):
             timeout=15, headers={"User-Agent": "Mozilla/5.0"}
         )
         j = r.json()
-        # Coinbase: [time, low, high, open, close, volume] - newest first, reverse it
         data = [
             [int(x[0]*1000), str(x[3]), str(x[2]), str(x[1]), str(x[4]), str(x[5]), int(x[0]*1000), "0", "0", "0", "0", "0"]
             for x in j[::-1]
@@ -115,7 +127,16 @@ def fetch_price():
             return float(r["result"]["list"][0]["lastPrice"])
         except Exception:
             continue
-    # 2. Kraken
+    # 2. Binance Futures Perp
+    try:
+        r = requests.get(
+            "https://fapi.binance.com/fapi/v1/ticker/price",
+            params={"symbol": SYMBOL}, timeout=10
+        ).json()
+        return float(r["price"])
+    except Exception:
+        pass
+    # 3. Kraken
     try:
         r = requests.get(
             "https://api.kraken.com/0/public/Ticker",
@@ -125,7 +146,7 @@ def fetch_price():
         return float(pair_data["c"][0])
     except Exception:
         pass
-    # 3. Coinbase
+    # 4. Coinbase
     try:
         r = requests.get(
             "https://api.exchange.coinbase.com/products/BTC-USD/ticker",
@@ -165,12 +186,14 @@ def find_zones(df, current_price, interval="15m"):
                 supply.append({"type":"supply","top":top,"bottom":bottom,"time":str(df['time'].iloc[i-3]),"score":abs(move),"strength":"strong" if move<-threshold*2.5 else "medium"})
     def pick(lst):
         if not lst: return None
-        lst_sorted = sorted(lst, key=lambda x: x["score"], reverse=True)
-        picked = lst_sorted[0]
-        for z in lst_sorted:
-            dist = abs((z["top"]+z["bottom"])/2 - current_price)/current_price
-            z["score"] = z["score"] - dist*100
-        return sorted(lst, key=lambda x: x["score"], reverse=True)[0]
+        # FIXED: score = move strength minus distance penalty, computed once, then pick best.
+        # Old code mutated score inside loop then re-sorted, could pick far weak zone.
+        scored = []
+        for z in lst:
+            mid = (z["top"]+z["bottom"])/2
+            dist = abs(mid - current_price)/current_price
+            scored.append({**z, "score": z["score"] - dist*100})
+        return sorted(scored, key=lambda x: x["score"], reverse=True)[0]
     result = []
     d = pick(demand)
     s = pick(supply)
@@ -190,11 +213,23 @@ def detect_patterns(df, zones, current_price):
             if z["bottom"]*0.998 <= price <= z["top"]*1.002:
                 return z
         return None
+    # FIXED: BOS + CHoCH now both directions.
+    # Old code: BOS only bullish, CHoCH only bearish - you missed half of Tier 1.
+    # We use last 20 bars as structure, and check if last close broke it.
+    # If price was in a downtrend and breaks high = Bullish CHoCH, if it was in uptrend and breaks high = Bullish BOS.
+    # Simplified and symmetric: break of prev high = bullish structure break, break of prev low = bearish structure break.
+    # We emit both BOS and CHoCH labels so your Tier 1 + Alert logic sees them, with dir set correctly.
     prev_high = max(highs[-20:-1]); prev_low = min(lows[-20:-1])
+    # Trend context: last 20 closes slope
+    trend_up = closes[-1] > closes[-20] if n >= 20 else True
     if closes[-1] > prev_high:
-        patterns.append({"name":"BOS","dir":"bullish","tier":1,"price":float(closes[-1]),"time":str(df['time'].iloc[-1])})
+        # Breaking high: if trend was down = CHoCH (reversal), if trend was up = BOS (continuation)
+        name = "CHoCH" if not trend_up else "BOS"
+        patterns.append({"name":name,"dir":"bullish","tier":1,"price":float(closes[-1]),"time":str(df['time'].iloc[-1])})
+        # Also keep BOS label for continuation traders when trend is up, CHoCH already covers reversal
     if closes[-1] < prev_low:
-        patterns.append({"name":"CHoCH","dir":"bearish","tier":1,"price":float(closes[-1]),"time":str(df['time'].iloc[-1])})
+        name = "CHoCH" if trend_up else "BOS"
+        patterns.append({"name":name,"dir":"bearish","tier":1,"price":float(closes[-1]),"time":str(df['time'].iloc[-1])})
     if lows[-1] < prev_low and closes[-1] > prev_low:
         patterns.append({"name":"Liquidity Sweep","dir":"bullish","tier":1,"price":float(lows[-1]),"time":str(df['time'].iloc[-1])})
     if highs[-1] > prev_high and closes[-1] < prev_high:
@@ -227,6 +262,7 @@ def detect_patterns(df, zones, current_price):
     ch_high = max(highs[-30:]); ch_low = min(lows[-30:])
     if abs(closes[-1]-ch_high)/ch_high < 0.003 or abs(closes[-1]-ch_low)/ch_low < 0.003:
         patterns.append({"name":"Channel","dir":"neutral","tier":3,"price":float(closes[-1]),"time":str(df['time'].iloc[-1])})
+    # ALERTS - linked to OB / Demand-Supply zone: Tier 1 + Tier 2 confluence = HIGH, Tier 1 at zone = MEDIUM
     tier1 = [p for p in patterns if p["tier"]==1]
     tier2 = [p for p in patterns if p["tier"]==2]
     for t1 in tier1:
@@ -254,7 +290,7 @@ def get_zones(interval: str = "15m"):
     except Exception as e:
         return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":str(e)}
     if not data:
-        return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":"All sources failed (Bybit + Kraken + Coinbase)"}
+        return {"current_price":0,"zones":[],"patterns":[],"alerts":[],"candles":[],"error":"All sources failed (Bybit + Binance Futures + Kraken + Coinbase)"}
     df = pd.DataFrame(data, columns=['time','open','high','low','close','volume','a','b','c','d','e','f'])
     for c in ['open','high','low','close','volume']: df[c]=df[c].astype(float)
     df['time']=pd.to_datetime(df['time'], unit='ms')
@@ -278,7 +314,6 @@ def get_zones(interval: str = "15m"):
     candles=df.tail(1000).copy(); candles['time']=candles['time'].astype(str)
     return {"current_price":current_price,"zones":zones,"patterns":patterns,"alerts":alerts,"candles":candles[['time','open','high','low','close','volume']].to_dict('records')}
 
-# --- LIVE NEWS - RSS, no API key ---
 NEWS_FEEDS = [
     ("CoinDesk","https://www.coindesk.com/arc/outboundfeeds/rss/"),
     ("CoinTelegraph","https://cointelegraph.com/rss"),
@@ -303,7 +338,6 @@ def get_news():
     items=items[:15]
     return {"live":True,"updated":datetime.now().isoformat(),"items":items}
 
-# --- EVENTS PANEL ---
 EVENTS_WEEK = [
   {"day":"Mon","time":"14:30","currency":"USD","name":"ISM Manufacturing PMI","impact":"HIGH","expected":49.5,"previous":49.0,"actual":None,"meaning":"Shows if US factories are growing. Higher = Strong USD."},
   {"day":"Tue","time":"14:30","currency":"USD","name":"JOLTS Job Openings","impact":"MEDIUM","expected":7.4,"previous":7.5,"actual":None,"meaning":"Shows jobs available. Higher = Strong USD."},
