@@ -1,4 +1,3 @@
-// frontend/app/page.tsx - FIXED: Drawings are GLOBAL - stay on ALL timeframes
 'use client'
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { createChart, ColorType, CandlestickSeries, LineStyle } from 'lightweight-charts'
@@ -9,6 +8,7 @@ const WS_URL = API.replace("http://","ws://").replace("https://","wss://")
 type Tool = 'cross' | 'trend' | 'hline' | 'fib' | 'short' | 'range' | 'long' | 'path' | 'rect'
 type Pt = { l: number, p: number }
 type Drawing = { id: number, type: Tool, pts: Pt[], label: string }
+type OB = { id: number, type: 'bullish' | 'bearish', top: number, bottom: number, time: number, endTime: number }
 
 export default function Home() {
   const [price, setPrice] = useState(0)
@@ -41,6 +41,12 @@ export default function Home() {
   const candlesRef = useRef<any[]>([])
   const hasLoadedGlobalRef = useRef(false)
 
+  // NEW: TradingView layout
+  const [showTopBar, setShowTopBar] = useState(true)
+  const [showForecast, setShowForecast] = useState(false)
+  const [showOB, setShowOB] = useState(true)
+  const [orderBlocks, setOrderBlocks] = useState<OB[]>([])
+
   const [history, setHistory] = useState<any[]>(() => {
     if (typeof window === 'undefined') return []
     try { return JSON.parse(localStorage.getItem("alertHistory") || "[]") } catch { return [] }
@@ -52,6 +58,40 @@ export default function Home() {
     { horizon: '4h', trend: 'UP', conf: 66 },
     { horizon: '24h', trend: 'UP', conf: 58 },
   ])
+
+  // NEW: Detect Order Blocks from candles - BOTH directions
+  const calcOrderBlocks = useCallback((candles: any[]) => {
+    if (candles.length < 10) return []
+    const obs: OB[] = []
+    for (let i = 2; i < candles.length - 3; i++) {
+      const c = candles[i]
+      const isDown = c.close < c.open
+      const isUp = c.close > c.open
+      // Bullish OB: last DOWN candle before strong UP move
+      if (isDown) {
+        const move = (candles[i+3].close - c.low) / c.low
+        if (move > 0.015) {
+          obs.push({ id: i, type: 'bullish', top: c.high, bottom: c.low, time: c.time, endTime: candles[candles.length-1].time })
+        }
+      }
+      // Bearish OB: last UP candle before strong DOWN move
+      if (isUp) {
+        const move = (c.high - candles[i+3].close) / c.high
+        if (move > 0.015) {
+          obs.push({ id: 10000+i, type: 'bearish', top: c.high, bottom: c.low, time: c.time, endTime: candles[candles.length-1].time })
+        }
+      }
+    }
+    // Keep only fresh last 4 of each, remove mitigated (price broke through)
+    const lastPrice = candles[candles.length-1].close
+    const fresh = obs.filter(o => {
+      if (o.type === 'bullish') return lastPrice > o.bottom // not broken
+      return lastPrice < o.top
+    })
+    const bullish = fresh.filter(o=>o.type==='bullish').slice(-3)
+    const bearish = fresh.filter(o=>o.type==='bearish').slice(-3)
+    return [...bullish, ...bearish]
+  }, [])
 
   useEffect(() => { fetch(`${API}/api/events`).then(r=>r.json()).then(d=>setEvents(d.events||[])).catch(()=>{}) }, [])
   const pushAlert = (a:any) => {
@@ -68,13 +108,10 @@ export default function Home() {
     load(); const t = setInterval(load, 60000); return () => clearInterval(t)
   }, [])
 
-  // FIX: GLOBAL drawings - one key for ALL timeframes, not per-timeframe
-  // Also migrates your old per-timeframe drawings (1h, 4h, etc) into global once
   const loadGlobalDrawings = (): Drawing[] => {
     try {
       const globalRaw = localStorage.getItem("drawings_global")
       if (globalRaw) { const p = JSON.parse(globalRaw); if (Array.isArray(p)) return p }
-      // Migration: merge old drawings_15m, drawings_1h, drawings_4h... into global
       const merged: Drawing[] = []; const seen = new Set<number>()
       ;["15m","30m","1h","2h","4h","12h","24h"].forEach(tf => {
         try {
@@ -195,23 +232,24 @@ export default function Home() {
   }, [tool])
   useEffect(() => { magnetRef.current = magnet }, [magnet])
 
+  // NEW: ResizeObserver now fills parent height (TradingView style)
   useEffect(() => {
     if (!chartRef.current) return
     const ro = new ResizeObserver(() => {
-      if (chartObj.current && chartRef.current) chartObj.current.applyOptions({ width: chartRef.current.clientWidth, height: showBottom ? 480 : 620 })
+      if (chartObj.current && chartRef.current) chartObj.current.applyOptions({ width: chartRef.current.clientWidth, height: chartRef.current.clientHeight })
       setTick(t=>t+1)
     })
     ro.observe(chartRef.current)
     const t = setTimeout(()=>setTick(x=>x+1), 80)
     return () => { ro.disconnect(); clearTimeout(t) }
-  }, [showRight, showBottom, showDrawPanel])
+  }, [showRight, showBottom, showDrawPanel, showTopBar])
 
   useEffect(() => {
     if (!chartRef.current) return
     const chart = createChart(chartRef.current, {
       layout: { background: { type: ColorType.Solid, color: '#0a0e17' }, textColor: '#d1d5db' },
       grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
-      width: chartRef.current.clientWidth, height: showBottom ? 480 : 620,
+      width: chartRef.current.clientWidth, height: chartRef.current.clientHeight || 600,
       timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 8 },
     })
     chartObj.current = chart
@@ -220,14 +258,12 @@ export default function Home() {
     let formatted: any[] = []
     const INTERVAL_SECONDS:any = { "15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400 }
     const intervalSec = INTERVAL_SECONDS[timeframe] || 3600
-    // FIX: On timeframe change, DO NOT clear drawings. Load global only once.
     if (!hasLoadedGlobalRef.current) {
       const saved = loadGlobalDrawings()
       drawingsRef.current = saved; setDrawings([...saved])
       hasLoadedGlobalRef.current = true
       setInfo(`Loaded ${saved.length} saved drawing(s) — they stay on ALL timeframes.`)
     }
-    // If drawings already exist in ref, keep them (don't overwrite)
     chart.timeScale().subscribeVisibleLogicalRangeChange(()=>setTick(t=>t+1))
     chart.timeScale().subscribeVisibleTimeRangeChange(()=>setTick(t=>t+1))
     // @ts-ignore
@@ -240,6 +276,7 @@ export default function Home() {
         candles.setData(formatted)
         candlesRef.current = formatted
         if (formatted.length) setPrice(formatted[formatted.length-1].close)
+        setOrderBlocks(calcOrderBlocks(formatted))
       }
       ;(d.zones||[]).forEach((z:any)=>{
         const color = z.type==='demand' ? '#22c55e' : '#ef4444'
@@ -259,9 +296,11 @@ export default function Home() {
         if (candleTime === last.time) {
           const updated = { ...last, close: data.price, high: Math.max(last.high, data.price), low: Math.min(last.low, data.price) }
           formatted[formatted.length-1]=updated; candles.update(updated); candlesRef.current = [...formatted]
+          setOrderBlocks(calcOrderBlocks(formatted))
         } else if (candleTime > last.time) {
           const nc = { time: candleTime as any, open: data.price, high: data.price, low: data.price, close: data.price }
           formatted.push(nc); candles.update(nc); candlesRef.current = [...formatted]
+          setOrderBlocks(calcOrderBlocks(formatted))
           fetch(`${API}/api/zones?interval=${timeframe}`).then(r=>r.json()).then(d=>{ setZones(d.zones||[]); setPatterns(d.patterns||[]); if(d.alerts) d.alerts.forEach(pushAlert) }).catch(()=>{})
         }
       }
@@ -376,6 +415,27 @@ export default function Home() {
     updateDrawings([]); setSelectedId(null); setInfo('All drawings cleared (all timeframes)')
   }
 
+  // NEW: Render Order Blocks as boxes on chart
+  const renderOrderBlocks = () => {
+    if (!showOB) return null
+    return orderBlocks.map(ob => {
+      const p1 = toXY2({ l: ob.time, p: ob.top })
+      const p2 = toXY2({ l: ob.endTime, p: ob.bottom })
+      const y = Math.min(p1.y, p2.y)
+      const h = Math.abs(p2.y - p1.y)
+      const x = p1.x
+      const w = Math.max((p2.x - p1.x), 60)
+      const isBull = ob.type === 'bullish'
+      const color = isBull ? '#22c55e' : '#ef4444'
+      return (
+        <g key={ob.id}>
+          <rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={0.18} stroke={color} strokeWidth={1} strokeDasharray="4 3" />
+          <text x={x+6} y={y+14} fill={color} fontSize={10} fontWeight="bold">{isBull ? 'BULL OB' : 'BEAR OB'}</text>
+        </g>
+      )
+    })
+  }
+
   const renderDrawing = (d: Drawing) => {
     const isSel = d.id === selectedId
     const stroke = isSel ? '#facc15' : d.type==='long' ? '#22c55e' : d.type==='short' ? '#ef4444' : d.type==='fib' ? '#f59e0b' : d.type==='range' ? '#38bdf8' : d.type==='hline' ? '#facc15' : '#a78bfa'
@@ -454,23 +514,33 @@ export default function Home() {
   ]
 
   return (
-    <div className="min-h-screen bg-[#0a0e17] text-white p-4">
-      <header className="flex justify-between items-center">
-        <h1 className="text-2xl font-bold">BTC Live Forecast ⚡</h1>
-        <div className="flex gap-2 items-center"><span className={`w-2 h-2 rounded-full animate-pulse ${status==='LIVE'?'bg-green-500':'bg-yellow-500'}`}></span><span>{status}</span></div>
-      </header>
-      <div className="bg-[#111827] rounded-xl p-4 mt-4 text-sm flex justify-between flex-wrap gap-2">
-        <p>🛠️ Drawings are <b>GLOBAL</b> — same line on 15m, 1h, 4h, 24h. <b>Esc</b> = deselect. <b>Ctrl+D</b> = duplicate.</p>
-        <div className="flex gap-2">
-          <button onClick={()=>setMagnet(!magnet)} className={`px-3 py-1 rounded-full font-bold text-xs ${magnet?'bg-orange-500 text-black':'bg-white/10'}`}>🧲 Magnet {magnet?'ON':'OFF'}</button>
-          <button onClick={deselectAll} className="bg-orange-500 text-black px-3 py-1 rounded-full font-bold text-xs">✕ Deselect</button>
-        </div>
+    <div className="h-[100dvh] flex flex-col bg-[#0a0e17] text-white overflow-hidden">
+      {/* COLLAPSIBLE TOP BAR */}
+      {showTopBar ? (
+        <header className="shrink-0 flex justify-between items-center px-3 py-2 border-b border-white/10">
+          <h1 className="text-base font-bold truncate">BTC Live ⚡ <span className="text-green-400">${price.toLocaleString()}</span></h1>
+          <div className="flex gap-2 items-center">
+            <span className={`w-2 h-2 rounded-full animate-pulse ${status==='LIVE'?'bg-green-500':'bg-yellow-500'}`}></span>
+            <span className="text-xs">{status}</span>
+            <button onClick={()=>setShowTopBar(false)} className="bg-white/10 w-7 h-7 rounded-full text-xs">v</button>
+          </div>
+        </header>
+      ) : (
+        <button onClick={()=>setShowTopBar(true)} className="absolute top-2 left-1/2 -translate-x-1/2 z-30 bg-black/70 border border-white/20 w-7 h-7 rounded-full text-xs">^</button>
+      )}
+
+      {/* Timeframes + Magnet - compact row */}
+      <div className="shrink-0 flex gap-1 px-2 py-1.5 overflow-x-auto">
+        {TIMEFRAMES.map(tf=>(<button key={tf} onClick={()=>setTimeframe(tf)} className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-bold ${timeframe===tf?"bg-orange-500 text-black":"bg-white/10 text-white/70"}`}>{tf.toUpperCase()}</button>))}
+        <button onClick={()=>setMagnet(!magnet)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${magnet?'bg-orange-500 text-black':'bg-white/10'}`}>🧲 {magnet?'ON':'OFF'}</button>
+        <button onClick={()=>setShowOB(!showOB)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${showOB?'bg-green-600':'bg-white/10'}`}>OB {showOB?'ON':'OFF'}</button>
+        <span className="text-xs text-white/50 self-center ml-1 whitespace-nowrap">Drawings: {drawings.length} • Global</span>
       </div>
-      <div className="flex gap-4 mt-4">
+
+      <div className="flex-1 flex gap-2 px-2 pb-2 min-h-0">
         {showDrawPanel ? (
-          <div className="w-[260px] shrink-0 bg-[#1a1a1a] rounded-xl p-3 h-fit sticky top-4">
+          <div className="w-[260px] shrink-0 bg-[#1a1a1a] rounded-xl p-3 overflow-y-auto">
             <div className="flex justify-between items-center mb-3"><h2 className="font-bold text-lg">Drawings</h2><button onClick={()=>setShowDrawPanel(false)} className="text-xs bg-white/10 px-2 py-1 rounded">◀ Hide</button></div>
-            <button onClick={()=>setMagnet(!magnet)} className={`w-full rounded-lg py-2 text-sm mb-3 font-bold ${magnet?'bg-orange-500 text-black':'bg-white/10'}`}>🧲 Magnet {magnet?'ON':'OFF'}</button>
             {DRAW_GROUPS.map(g=>(
               <div key={g.title} className="mb-4">
                 <p className="text-[11px] tracking-wider text-gray-400 font-bold mb-2">{g.title}</p>
@@ -488,78 +558,87 @@ export default function Home() {
             <button onClick={deselectAll} className="w-full bg-orange-500 text-black rounded-lg py-2 text-sm mt-2 font-bold">✕ Deselect (Esc)</button>
             {selectedId != null && (
               <>
-                <button onClick={duplicateSelected} className="w-full bg-blue-500 rounded-lg py-2 text-sm mt-2 font-bold">⧉ Duplicate Selected (Ctrl+D)</button>
-                <button onClick={deleteSelected} className="w-full bg-red-500 rounded-lg py-2 text-sm mt-2 font-bold">🗑️ Delete Selected (Del)</button>
+                <button onClick={duplicateSelected} className="w-full bg-blue-500 rounded-lg py-2 text-sm mt-2 font-bold">⧉ Duplicate Selected</button>
+                <button onClick={deleteSelected} className="w-full bg-red-500 rounded-lg py-2 text-sm mt-2 font-bold">🗑️ Delete Selected</button>
               </>
             )}
-            <button onClick={clearAllDrawings} className="w-full bg-white/10 rounded-lg py-2 text-sm mt-2">🗑️ Clear All (all timeframes)</button>
-            <p className="text-xs text-gray-400 mt-3">Drawings are global now. Draw on 1h → switch to 4h → same drawing at same price/time.</p>
+            <button onClick={clearAllDrawings} className="w-full bg-white/10 rounded-lg py-2 text-sm mt-2">🗑️ Clear All</button>
           </div>
         ) : (
-          <button onClick={()=>setShowDrawPanel(true)} className="bg-[#1a1a1a] rounded-xl px-3 py-4 h-fit sticky top-4 text-xs font-bold">▶<br/>D<br/>R<br/>A<br/>W</button>
+          <button onClick={()=>setShowDrawPanel(true)} className="bg-[#1a1a1a] rounded-xl px-2 py-4 h-fit sticky top-4 text-xs font-bold shrink-0">▶<br/>D<br/>R<br/>A<br/>W</button>
         )}
-        <div className="flex-1 flex gap-4 min-w-0">
-          <div className="flex-1 bg-[#111827] rounded-xl p-4 min-w-0">
-            <div className="flex justify-between mb-2 flex-wrap gap-2"><h2>BTC/USDT - ${price.toLocaleString()}</h2><span>Drawings: {drawings.length} • Global • Saved ✓</span></div>
-            <div className="flex gap-2 mb-3 flex-wrap">{TIMEFRAMES.map(tf=>(<button key={tf} onClick={()=>setTimeframe(tf)} className={`px-3 py-1.5 rounded-full text-xs font-bold ${timeframe===tf?"bg-orange-500 text-black":"bg-white/10 text-white/70"}`}>{tf.toUpperCase()}</button>))}</div>
-            <div className="bg-blue-500/10 border border-blue-500/30 rounded-lg p-2 mb-2 text-sm">
-              <div>🛠️ Active: <b>{tool.toUpperCase()}</b> — {hint || 'Select a drawing tool'} • 🧲 Magnet {magnet?'ON':'OFF'}</div>
-              <div className="font-bold text-yellow-300 mt-1">{info}</div>
-            </div>
-            <div className="relative w-full" style={{height: showBottom ? 480 : 620}}>
-              <div ref={chartRef} className="absolute inset-0" onClick={()=>{ if (tool==='cross') setSelectedId(null) }} />
-              <svg className="absolute inset-0 w-full h-full" style={{ pointerEvents: tool === 'cross' ? 'none' : 'auto', touchAction: 'none', zIndex: 10 }} onMouseDown={onOverlayMouseDown} onDoubleClick={onOverlayDoubleClick}>
-                <rect x={0} y={0} width="100%" height="100%" fill="transparent" />
-                {drawings.map(renderDrawing)}
+
+        {/* MAIN CHART - fills all remaining height like TradingView */}
+        <div className="flex-1 flex flex-col min-w-0 bg-[#111827] rounded-xl overflow-hidden relative">
+          <div className="flex-1 relative min-h-0">
+            <div ref={chartRef} className="absolute inset-0" onClick={()=>{ if (tool==='cross') setSelectedId(null) }} />
+            <svg className="absolute inset-0 w-full h-full" style={{ pointerEvents: tool === 'cross' ? 'none' : 'auto', touchAction: 'none', zIndex: 10 }} onMouseDown={onOverlayMouseDown} onDoubleClick={onOverlayDoubleClick}>
+              <rect x={0} y={0} width="100%" height="100%" fill="transparent" />
+              {renderOrderBlocks()}
+              {drawings.map(renderDrawing)}
+            </svg>
+            {tool === 'cross' && (
+              <svg className="absolute inset-0 w-full h-full pointer-events-none" style={{zIndex: 11}}>
+                <g style={{ pointerEvents: 'auto' }}>{renderOrderBlocks()}{drawings.map(renderDrawing)}</g>
               </svg>
-              {tool === 'cross' && (
-                <svg className="absolute inset-0 w-full h-full pointer-events-none" style={{zIndex: 11}}>
-                  <g style={{ pointerEvents: 'auto' }}>{drawings.map(renderDrawing)}</g>
-                </svg>
+            )}
+
+            {/* SMALL BTC FORECAST PILL - replaces big box */}
+            <div className="absolute top-2 left-2 z-20">
+              <button onClick={()=>setShowForecast(!showForecast)} className="bg-black/80 border border-white/20 backdrop-blur rounded-full px-3 py-1.5 text-xs font-bold flex gap-1 items-center">
+                <span className="text-green-400">▲</span> BTC Bullish 58% <span>{showForecast?'▲':'▼'}</span>
+              </button>
+              {showForecast && (
+                <div className="mt-1 bg-black/90 border border-white/20 rounded-xl p-3 w-[190px] text-xs">
+                  <p className="font-bold mb-2">24H Forecast</p>
+                  {forecast.map(f=>(<div key={f.horizon} className="flex justify-between py-1 border-b border-white/10"><span>{f.horizon}</span><span className={f.trend==='UP'?'text-green-400':'text-red-400'}>{f.trend}</span><span>{f.conf}%</span></div>))}
+                  <p className="text-white/50 mt-2">{info}</p>
+                </div>
               )}
             </div>
-            <div className="mt-4"><h3 className="font-bold">📊 Patterns ({timeframe})</h3>
+
+            {/* Active tool hint - small overlay */}
+            <div className="absolute bottom-2 left-2 z-20 bg-black/70 rounded-full px-3 py-1 text-[11px] max-w-[80%] truncate">{tool.toUpperCase()} — {hint || 'Pan / Zoom'} • {info}</div>
+          </div>
+        </div>
+
+        {showRight ? (
+          <div className="w-[320px] shrink-0 flex flex-col gap-4 overflow-y-auto">
+            <button onClick={()=>setShowRight(false)} className="self-end bg-white/10 px-2 py-1 rounded text-xs">Hide Panel ▶</button>
+            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-2">Order Blocks</h2>
+              <label className="flex justify-between text-sm py-1"><span>Bullish + Bearish</span><button onClick={()=>setShowOB(!showOB)} className={`px-3 py-1 rounded-full text-xs font-bold ${showOB?'bg-green-600':'bg-white/10'}`}>{showOB?'ON':'OFF'}</button></label>
+              <p className="text-xs text-gray-400">Showing {orderBlocks.length} fresh OBs. Green = bounce up, Red = reject down.</p>
+            </div>
+            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">📊 Patterns ({timeframe})</h2>
               {patterns.length===0 && <p className="text-sm text-gray-400">No strong pattern yet.</p>}
               {patterns.map((p:any,i:number)=>(<div key={i} className="flex justify-between py-1 border-b border-gray-800 text-sm"><span>{p.name} — Tier {p.tier}</span><span className={p.dir==='bullish'?'text-green-400':p.dir==='bearish'?'text-red-400':'text-gray-300'}>{p.dir} • ${Math.round(p.price).toLocaleString()}</span></div>))}
             </div>
-            <div className="mt-4"><div className="flex justify-between items-center"><h3 className="font-bold">🔔 Alert History</h3><button onClick={()=>{setHistory([]); localStorage.removeItem("alertHistory")}} className="text-xs bg-white/10 px-2 py-1 rounded">Clear</button></div>
-              {history.length===0 && <p className="text-sm text-gray-400 mt-2">No alerts yet.</p>}
+            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">🔔 Alert History</h2>
+              {history.length===0 && <p className="text-sm text-gray-400">No alerts yet.</p>}
               {history.map((h:any,i:number)=>(<div key={i} className="flex justify-between py-2 border-b border-gray-800 text-sm"><span>{h.time} • {h.tf} • {h.type}</span><span className={h.dir==='bullish'?'text-green-400':'text-red-400'}>${Math.round(h.price).toLocaleString()} • {h.confidence}</span></div>))}
             </div>
+            <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">📰 Live News</h2>
+              {news.length===0 && <p className="text-sm text-gray-400">Loading...</p>}
+              {news.map((n:any,i:number)=>(<a key={i} href={n.link} target="_blank" className="block py-2 border-b border-gray-800"><p className="text-sm font-medium">{n.title}</p><p className="text-xs text-gray-400">{n.source} • {n.sentiment}</p></a>))}
+            </div>
           </div>
-          {showRight ? (
-            <div className="w-[320px] shrink-0 flex flex-col gap-4">
-              <button onClick={()=>setShowRight(false)} className="self-end bg-white/10 px-2 py-1 rounded text-xs">Hide Panel ▶</button>
-              <div className="bg-[#111827] rounded-xl p-4 h-fit"><h2 className="font-bold mb-3">24H Forecast</h2>
-                {forecast.map(f=>(<div key={f.horizon} className="flex justify-between py-2 border-b border-gray-700"><span>{f.horizon}</span><span className={f.trend==='UP'?'text-green-400':'text-red-400'}>{f.trend}</span><span>{f.conf}%</span></div>))}
-              </div>
-              <div className="bg-[#111827] rounded-xl p-4 h-fit"><h2 className="font-bold mb-3">📰 Live News <span className="text-red-400 text-xs">● LIVE</span></h2>
-                {news.length===0 && <p className="text-sm text-gray-400">Loading...</p>}
-                {news.map((n:any,i:number)=>(<a key={i} href={n.link} target="_blank" className="block py-2 border-b border-gray-800"><p className="text-sm font-medium">{n.title}</p><p className="text-xs text-gray-400">{n.source} • {n.sentiment}</p></a>))}
-              </div>
-            </div>
-          ) : (
-            <button onClick={()=>setShowRight(true)} className="bg-[#111827] rounded-xl px-3 py-4 h-fit sticky top-4 text-xs font-bold">◀<br/>P<br/>A<br/>N<br/>E<br/>L</button>
-          )}
-        </div>
+        ) : (
+          <button onClick={()=>setShowRight(true)} className="bg-[#111827] rounded-xl px-2 py-4 h-fit sticky top-4 text-xs font-bold shrink-0">◀<br/>P<br/>A<br/>N<br/>E<br/>L</button>
+        )}
       </div>
+
+      {/* Bottom events - collapsed by default to save space */}
       {showBottom ? (
-        <div className="bg-[#111827] rounded-xl p-4 mt-4">
-          <div className="flex justify-between items-center"><h2 className="font-bold mb-3">📅 News For The Week</h2><button onClick={()=>setShowBottom(false)} className="bg-white/10 px-2 py-1 rounded text-xs">Hide ▲</button></div>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="shrink-0 bg-[#111827] mx-2 mb-2 rounded-xl p-3 max-h-[30vh] overflow-y-auto">
+          <div className="flex justify-between items-center"><h2 className="font-bold">📅 News For The Week</h2><button onClick={()=>setShowBottom(false)} className="bg-white/10 px-2 py-1 rounded text-xs">Hide ▲</button></div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">
           {events.map((e:any,i:number)=>(
-            <div key={i} className="py-3 border-b border-gray-800">
-              <div className="flex justify-between text-sm"><span className="font-bold">{e.day} {e.time} • {e.currency}</span><span className={e.impact==='HIGH'?'text-red-400':'text-yellow-400'}>{e.impact}</span></div>
-              <p className="text-sm mt-1">{e.name}</p>
-              <p className="text-xs text-gray-400">{e.meaning}</p>
-              <p className="text-xs mt-1">Expected: {e.expected} • Previous: {e.previous}</p>
-              {e.status==='UPCOMING' ? (<div className="mt-2 bg-yellow-500/10 rounded p-2"><p className="text-xs">⏳ {e.expect}</p><p className="text-xs font-bold mt-1">👉 {e.action}</p></div>) : (<div className="mt-2 bg-green-500/10 rounded p-2"><p className="text-xs">✅ {e.interpretation}</p><p className="text-xs font-bold mt-1">👉 {e.action}</p></div>)}
-            </div>
+            <div key={i} className="py-2 border-b border-gray-800 text-sm"><div className="flex justify-between"><span className="font-bold">{e.day} {e.time} • {e.currency}</span><span className={e.impact==='HIGH'?'text-red-400':'text-yellow-400'}>{e.impact}</span></div><p className="mt-1">{e.name}</p></div>
           ))}
           </div>
         </div>
       ) : (
-        <button onClick={()=>setShowBottom(true)} className="w-full bg-[#111827] rounded-xl p-3 mt-4 text-sm font-bold">Show Events This Week ▼</button>
+        <button onClick={()=>setShowBottom(true)} className="shrink-0 mx-2 mb-2 bg-[#111827] rounded-xl p-2 text-xs font-bold">Show Events This Week ▼</button>
       )}
     </div>
   )
