@@ -11,11 +11,23 @@ type OB = { id: number, type: 'bullish' | 'bearish', top: number, bottom: number
 
 const strengthScore = (s: string) => s === 'strong' ? 3 : s === 'medium' ? 2 : 1
 
-// LOCKED ZONES: keep strongest, only replace if strictly stronger or broken
+function getInitialLockedZones(): any[] {
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = JSON.parse(localStorage.getItem("lockedZones") || "[]")
+      if (saved && saved.length) return saved
+    } catch {}
+  }
+  return [
+    { type: 'supply', top: 61751, bottom: 61400, strength: 'strong' },
+    { type: 'demand', top: 57900, bottom: 57742, strength: 'strong' },
+  ]
+}
+
 function mergeLockedZones(prev: any[], incoming: any[], price: number) {
   if (!prev || prev.length === 0) return incoming
   if (!incoming || incoming.length === 0) return prev
-  const pickBest = (list: any[]) => list.sort((a,b) => strengthScore(b.strength) - strengthScore(a.strength))[0]
+  const pickBest = (list: any[]) => [...list].sort((a,b) => strengthScore(b.strength) - strengthScore(a.strength))[0]
   const lockedSupply = pickBest(prev.filter(z => z.type === 'supply'))
   const lockedDemand = pickBest(prev.filter(z => z.type === 'demand'))
   const newSupply = pickBest(incoming.filter(z => z.type === 'supply'))
@@ -74,7 +86,7 @@ export default function Home() {
   const [orderBlocks, setOrderBlocks] = useState<OB[]>([])
   const [isLandscape, setIsLandscape] = useState(false)
   const [showLandscapeControls, setShowLandscapeControls] = useState(false)
-  const lockedZonesRef = useRef<any[]>([])
+  const lockedZonesRef = useRef<any[]>(getInitialLockedZones())
   const [history, setHistory] = useState<any[]>(() => {
     if (typeof window === 'undefined') return []
     try { return JSON.parse(localStorage.getItem("alertHistory") || "[]") } catch { return [] }
@@ -394,10 +406,10 @@ export default function Home() {
     // @ts-ignore
     if (candles.priceScale) candles.priceScale().subscribeVisiblePriceRangeChange?.(()=>setTick(t=>t+1))
     fetch(`${API}/api/zones?interval=${timeframe}`).then(r=>r.json()).then(d=>{
-      // FIXED: lock zones + draw 1 line per zone, not 3
-      const currentPrice = d.current_price || priceRef.current
+      const currentPrice = d.current_price || priceRef.current || (d.candles?.length ? Number(d.candles[d.candles.length-1].close) : 0)
       const locked = mergeLockedZones(lockedZonesRef.current, d.zones || [], currentPrice)
       lockedZonesRef.current = locked
+      try { localStorage.setItem("lockedZones", JSON.stringify(locked)) } catch {}
       setZones(locked); setPatterns(d.patterns||[]); setStatus('LIVE • Binance Futures Perp')
       if (d.alerts) d.alerts.forEach(pushAlert)
       if (d.candles) {
@@ -406,13 +418,7 @@ export default function Home() {
         if (formatted.length) { setPrice(formatted[formatted.length-1].close); priceRef.current = formatted[formatted.length-1].close }
         setOrderBlocks(calcOrderBlocks(formatted))
       }
-      ;(locked||[]).forEach((z:any)=>{
-        const isSupply = z.type === 'supply'
-        const color = isSupply ? '#ef4444' : '#22c55e'
-        const mid = (Number(z.top)+Number(z.bottom))/2
-        // ONLY 1 line per zone - solid, thick, with clear label on price axis
-        candles.createPriceLine({ price: mid, color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${isSupply ? 'SUPPLY' : 'DEMAND'} $${Math.round(mid).toLocaleString()} • ${z.strength}` })
-      })
+      // Zones are drawn as BOXES in renderZones() overlay, not as single lines, so you keep top/bottom for SL
       setTick(t=>t+1)
     }).catch(()=>setStatus('Backend offline'))
     return () => { chart.remove() }
@@ -465,8 +471,34 @@ export default function Home() {
     const to = Math.min(total + 5, from + 60)
     try { chart.timeScale().setVisibleLogicalRange({ from, to }) } catch {}
     setSelectedId(ob.id)
-    setInfo(`${ob.type === 'bullish' ? '🟡 BULL OB' : '🟠 BEAR OB'} $${Math.round(ob.bottom).toLocaleString()} — $${Math.round(ob.top).toLocaleString()} • Tap again to reset`)
+    setInfo(`${ob.type === 'bullish' ? '⬛ BULL OB' : '⬛ BEAR OB'} $${Math.round(ob.bottom).toLocaleString()} — $${Math.round(ob.top).toLocaleString()} • Tap again to reset`)
     setTick(t=>t+1)
+  }
+
+  const renderZones = () => {
+    if (!zones.length) return null
+    const chartW = chartRef.current?.clientWidth || 800
+    const w = Math.max(100, chartW - 70)
+    return zones.map((z: any, i: number) => {
+      const pTop = toXY2({ l: candlesRef.current[0]?.time || 0, p: Number(z.top) })
+      const pBot = toXY2({ l: candlesRef.current[0]?.time || 0, p: Number(z.bottom) })
+      const y = Math.min(pTop.y, pBot.y)
+      const h = Math.max(12, Math.abs(pBot.y - pTop.y))
+      const isSupply = z.type === 'supply'
+      const color = isSupply ? '#ef4444' : '#22c55e'
+      const mid = (Number(z.top) + Number(z.bottom)) / 2
+      const sl = isSupply ? Number(z.top) : Number(z.bottom)
+      const label = `${isSupply ? 'SUPPLY' : 'DEMAND'} $${Math.round(mid).toLocaleString()} • ${z.strength} • SL $${Math.round(sl).toLocaleString()}`
+      const labelW = Math.min(w - 8, label.length * 6.2 + 16)
+      return (
+        <g key={`zone-${i}`}>
+          <rect x={0} y={y} width={w} height={h} fill={color} fillOpacity={0.16} stroke={color} strokeWidth={1.5} />
+          <rect x={w - labelW - 2} y={y + 2} width={labelW} height={16} rx={8} fill={color} />
+          <text x={w - labelW + 6} y={y + 14} fill="#ffffff" fontSize={10} fontWeight="bold">{label}</text>
+          <text x={6} y={y + 14} fill={color} fontSize={10} fontWeight="bold">${Math.round(Number(z.bottom)).toLocaleString()} - ${Math.round(Number(z.top)).toLocaleString()}</text>
+        </g>
+      )
+    })
   }
 
   const renderOrderBlocks = () => {
@@ -480,13 +512,11 @@ export default function Home() {
       const y = Math.min(pTop.y, pBot.y)
       const h = Math.max(8, Math.abs(pBot.y - pTop.y))
       const isBull = ob.type === 'bullish'
-      // FIXED: OB colours DIFFERENT from Supply/Demand
-      // Bull OB = lime/yellow, Bear OB = orange - never same as Demand green / Supply red
-      const color = isBull ? '#a3e635' : '#fb923c'
+      const labelColor = isBull ? '#a3e635' : '#fb923c'
       const isSel = selectedId === ob.id
       const label = isBull ? 'BULL OB' : 'BEAR OB'
       const labelW = label.length * 7 + 14
-      return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={isSel ? 0.28 : 0.12} stroke={color} strokeWidth={isSel ? 2 : 1.2} strokeDasharray="6 4" /><rect x={x+4} y={y+4} width={labelW} height={16} rx={8} fill="#000000" fillOpacity={0.85} /><text x={x+11} y={y+15} fill={color} fontSize={10} fontWeight="bold">{label}</text><rect x={x+4} y={y+h-18} width={64} height={14} rx={7} fill="#000000" fillOpacity={0.75} /><text x={x+10} y={y+h-8} fill="#ffffff" fontSize={9} fontWeight="bold">${Math.round(ob.bottom).toLocaleString()}</text></g>)
+      return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill="#000000" fillOpacity={isSel ? 0.85 : 0.65} stroke="#ffffff" strokeWidth={isSel ? 2 : 1.5} strokeDasharray="6 4" /><rect x={x+4} y={y+4} width={labelW} height={16} rx={8} fill="#000000" fillOpacity={0.9} stroke="#ffffff" strokeWidth={0.8} /><text x={x+11} y={y+15} fill={labelColor} fontSize={10} fontWeight="bold">{label}</text><rect x={x+4} y={y+h-18} width={64} height={14} rx={7} fill="#ffffff" /><text x={x+10} y={y+h-8} fill="#000000" fontSize={9} fontWeight="bold">${Math.round(ob.bottom).toLocaleString()}</text></g>)
     })
   }
 
@@ -531,7 +561,7 @@ export default function Home() {
             {TIMEFRAMES.map(tf=>(<button key={tf} onClick={()=>setTimeframe(tf)} className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-bold ${timeframe===tf?"bg-orange-500 text-black":"bg-white/10 text-white/70"}`}>{tf.toUpperCase()}</button>))}
             <button onClick={()=>setMagnet(!magnet)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${magnet?'bg-orange-500 text-black':'bg-white/10'}`}>🧲 {magnet?'ON':'OFF'}</button>
             <button onClick={()=>setShowOB(!showOB)} className="shrink-0 px-2 py-1.5 rounded-full font-bold text-xs bg-white/10 flex items-center gap-1.5">
-              <span className={`w-2.5 h-2.5 rounded-full ${showOB ? 'bg-green-500 shadow-[0_0_6px_#22c55e]' : 'bg-gray-500'}`}></span> OB
+              <span className={`w-2.5 h-2.5 rounded-full ${showOB ? 'bg-white shadow-[0_0_6px_#ffffff]' : 'bg-gray-500'}`}></span> OB
             </button>
             <button onClick={()=>{ if(document.fullscreenElement) document.exitFullscreen(); else (document.documentElement as any).requestFullscreen?.() }} className="shrink-0 px-3 py-1.5 rounded-full font-bold text-xs bg-white/10">⛶ Fullscreen</button>
             <span className="text-xs text-white/50 self-center ml-1 whitespace-nowrap">Drawings: {drawings.length} • Global</span>
@@ -562,12 +592,13 @@ export default function Home() {
             {tool !== 'cross' ? (
               <svg className="absolute inset-0 w-full h-full" style={{ touchAction: 'none', zIndex: 10 }} onMouseDown={onOverlayMouseDown} onDoubleClick={onOverlayDoubleClick}>
                 <rect x={0} y={0} width="100%" height="100%" fill="transparent" />
+                {renderZones()}
                 {renderOrderBlocks()}
                 {drawings.map(renderDrawing)}
               </svg>
             ) : (
               <svg className="absolute inset-0 w-full h-full pointer-events-none" style={{zIndex: 11}}>
-                <g style={{ pointerEvents: 'auto' }}>{renderOrderBlocks()}{drawings.map(renderDrawing)}</g>
+                <g style={{ pointerEvents: 'auto' }}>{renderZones()}{renderOrderBlocks()}{drawings.map(renderDrawing)}</g>
               </svg>
             )}
             {(!isLandscape || showLandscapeControls) && (
@@ -584,10 +615,10 @@ export default function Home() {
             <button onClick={()=>setShowRight(false)} className="self-end bg-white/10 px-2 py-1 rounded text-xs">Hide Panel ▶</button>
             <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-2">Order Blocks</h2>
               <label className="flex justify-between text-sm py-1"><span>Show OB</span>
-                <button onClick={()=>setShowOB(!showOB)} className="flex items-center gap-2"><span className={`w-3 h-3 rounded-full ${showOB ? 'bg-green-500 shadow-[0_0_6px_#22c55e]' : 'bg-gray-500'}`}></span><span className="text-xs">{showOB?'ON':'OFF'}</span></button>
+                <button onClick={()=>setShowOB(!showOB)} className="flex items-center gap-2"><span className={`w-3 h-3 rounded-full ${showOB ? 'bg-white shadow-[0_0_6px_#ffffff]' : 'bg-gray-500'}`}></span><span className="text-xs">{showOB?'ON':'OFF'}</span></button>
               </label>
               <p className="text-xs text-gray-400">Tap an OB box on the chart to zoom to it. Showing {showOB ? orderBlocks.length : 0} fresh OBs.</p>
-              {showOB && orderBlocks.map((ob:any)=>(<button key={ob.id} onClick={()=>focusOrderBlock(ob)} className="w-full text-left mt-2 bg-white/5 rounded-lg px-2 py-2 text-xs"><span className={ob.type==='bullish'?'text-[#a3e635]':'text-[#fb923c]'}>{ob.type==='bullish'?'🟡 BULL OB':'🟠 BEAR OB'}</span> <span>${Math.round(ob.bottom).toLocaleString()} — ${Math.round(ob.top).toLocaleString()}</span></button>))}
+              {showOB && orderBlocks.map((ob:any)=>(<button key={ob.id} onClick={()=>focusOrderBlock(ob)} className="w-full text-left mt-2 bg-white/5 rounded-lg px-2 py-2 text-xs"><span className={ob.type==='bullish'?'text-[#a3e635]':'text-[#fb923c]'}>{ob.type==='bullish'?'⬛ BULL OB':'⬛ BEAR OB'}</span> <span>${Math.round(ob.bottom).toLocaleString()} — ${Math.round(ob.top).toLocaleString()}</span></button>))}
             </div>
             <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">📊 Patterns ({timeframe})</h2>{patterns.length===0 && <p className="text-sm text-gray-400">No strong pattern yet.</p>}{patterns.map((p:any,i:number)=>(<div key={i} className="flex justify-between py-1 border-b border-gray-800 text-sm"><span>{p.name} — Tier {p.tier}</span><span className={p.dir==='bullish'?'text-green-400':p.dir==='bearish'?'text-red-400':'text-gray-300'}>{p.dir} • ${Math.round(p.price).toLocaleString()}</span></div>))}</div>
             <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">🔔 Alert History</h2>{history.length===0 && <p className="text-sm text-gray-400">No alerts yet.</p>}{history.map((h:any,i:number)=>(<div key={i} className="flex justify-between py-2 border-b border-gray-800 text-sm"><span>{h.time} • {h.tf} • {h.type}</span><span className={h.dir==='bullish'?'text-green-400':'text-red-400'}>${Math.round(h.price).toLocaleString()} • {h.confidence}</span></div>))}</div>
