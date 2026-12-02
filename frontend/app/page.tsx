@@ -2,8 +2,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { createChart, ColorType, CandlestickSeries, LineStyle } from 'lightweight-charts'
 
-const API = process.env.NEXT_PUBLIC_API_URL || "https://btc-alerts-a8td.onrender.com" 
-const WS_URL = API.replace("http://","ws://").replace("https://","wss://")
+const API = process.env.NEXT_PUBLIC_API_URL || "https://btc-alerts-a8td.onrender.com"
 
 type Tool = 'cross' | 'trend' | 'hline' | 'fib' | 'short' | 'range' | 'long' | 'path' | 'rect'
 type Pt = { l: number, p: number }
@@ -42,7 +41,6 @@ export default function Home() {
   const hasLoadedGlobalRef = useRef(false)
   const [showTopBar, setShowTopBar] = useState(true)
   const [showForecast, setShowForecast] = useState(false)
-  // FIX OB: hidden first, dot toggle
   const [showOB, setShowOB] = useState(false)
   const [orderBlocks, setOrderBlocks] = useState<OB[]>([])
   const [isLandscape, setIsLandscape] = useState(false)
@@ -90,24 +88,28 @@ export default function Home() {
     return [...bullishBelow, ...bearishAbove]
   }, [])
 
-  // FIX PRICE: Direct Bybit BTCUSDT Perp live feed - no backend lag, same as your Bybit app
+  // FIX PRICE: Bybit Perp direct, fallback to Binance Perp if Bybit blocked
   useEffect(() => {
     let ws: WebSocket | null = null
     let retry: any = null
+    let useBinance = false
     const connect = () => {
       try {
-        ws = new WebSocket('wss://stream.bybit.com/v5/public/linear')
-        ws.onopen = () => {
-          ws?.send(JSON.stringify({ op: 'subscribe', args: ['tickers.BTCUSDT'] }))
+        if (!useBinance) {
+          ws = new WebSocket('wss://stream.bybit.com/v5/public/linear')
+          ws.onopen = () => { ws?.send(JSON.stringify({ op: 'subscribe', args: ['tickers.BTCUSDT'] })) }
+        } else {
+          ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@ticker')
         }
         ws.onmessage = (e) => {
           try {
             const d = JSON.parse(e.data)
-            const p = Number(d?.data?.lastPrice)
+            let p = 0
+            if (!useBinance) p = Number(d?.data?.lastPrice)
+            else p = Number(d?.c)
             if (!p) return
             setPrice(p)
-            setStatus('LIVE • Bybit Perp')
-            // Update live candle in real-time with Bybit price
+            setStatus(useBinance ? 'LIVE • Binance Perp' : 'LIVE • Bybit Perp')
             const series = candleRef.current
             const candles = candlesRef.current
             if (series && candles.length) {
@@ -132,7 +134,10 @@ export default function Home() {
             }
           } catch {}
         }
-        ws.onclose = () => { retry = setTimeout(connect, 3000) }
+        ws.onclose = () => {
+          if (!useBinance) { useBinance = true; retry = setTimeout(connect, 500) }
+          else retry = setTimeout(connect, 3000)
+        }
         ws.onerror = () => { try { ws?.close() } catch {} }
       } catch {}
     }
@@ -282,16 +287,14 @@ export default function Home() {
       grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
       width: chartRef.current.clientWidth, height: chartRef.current.clientHeight || 600,
       timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 8 },
-      handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouch: true, vertTouch: true },
-      handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
-      kineticScroll: { mouse: true, touch: true },
+      handleScroll: true,
+      handleScale: true,
+      kineticScroll: true,
     })
     chartObj.current = chart
     const candles = chart.addSeries(CandlestickSeries, { upColor: '#26a69a', downColor: '#ef5350', borderVisible: false, wickUpColor: '#26a69a', wickDownColor: '#ef5350' })
     candleRef.current = candles
     let formatted: any[] = []
-    const INTERVAL_SECONDS:any = { "15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400 }
-    const intervalSec = INTERVAL_SECONDS[timeframe] || 3600
     if (!hasLoadedGlobalRef.current) { const saved = loadGlobalDrawings(); drawingsRef.current = saved; setDrawings([...saved]); hasLoadedGlobalRef.current = true; setInfo(`Loaded ${saved.length} saved drawing(s) — they stay on ALL timeframes.`) }
     chart.timeScale().subscribeVisibleLogicalRangeChange(()=>setTick(t=>t+1))
     chart.timeScale().subscribeVisibleTimeRangeChange(()=>setTick(t=>t+1))
@@ -315,7 +318,6 @@ export default function Home() {
       })
       setTick(t=>t+1)
     }).catch(()=>setStatus('Backend offline'))
-    // NOTE: price now comes from Bybit direct WS above, not this backend WS - backend WS removed to stop lag / double updates
     return () => { chart.remove() }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeframe])
@@ -409,7 +411,6 @@ export default function Home() {
           <div className="shrink-0 flex gap-1 px-2 py-1.5 overflow-x-auto items-center">
             {TIMEFRAMES.map(tf=>(<button key={tf} onClick={()=>setTimeframe(tf)} className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-bold ${timeframe===tf?"bg-orange-500 text-black":"bg-white/10 text-white/70"}`}>{tf.toUpperCase()}</button>))}
             <button onClick={()=>setMagnet(!magnet)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${magnet?'bg-orange-500 text-black':'bg-white/10'}`}>🧲 {magnet?'ON':'OFF'}</button>
-            {/* OB DOT TOGGLE - tap dot to show/hide */}
             <button onClick={()=>setShowOB(!showOB)} className="shrink-0 px-2 py-1.5 rounded-full font-bold text-xs bg-white/10 flex items-center gap-1.5">
               <span className={`w-2.5 h-2.5 rounded-full ${showOB ? 'bg-green-500 shadow-[0_0_6px_#22c55e]' : 'bg-gray-500'}`}></span> OB
             </button>
