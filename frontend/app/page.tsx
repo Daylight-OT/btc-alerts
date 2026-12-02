@@ -21,8 +21,10 @@ export default function Home() {
   const chartRef = useRef<HTMLDivElement>(null)
   const chartObj = useRef<any>(null)
   const candleRef = useRef<any>(null)
+  const priceRef = useRef(0)
+  const lastWsAtRef = useRef(0)
   const [showRight, setShowRight] = useState(false)
-  const [showBottom, setShowBottom] = useState(false)
+  const [showBottom, setShowBottom] = useState(true)
   const [showDrawPanel, setShowDrawPanel] = useState(false)
   const [tool, setTool] = useState<Tool>('cross')
   const toolRef = useRef<Tool>('cross')
@@ -41,7 +43,7 @@ export default function Home() {
   const hasLoadedGlobalRef = useRef(false)
   const [showTopBar, setShowTopBar] = useState(true)
   const [showForecast, setShowForecast] = useState(false)
-  const [showOB, setShowOB] = useState(false)
+  const [showOB, setShowOB] = useState(true)
   const [orderBlocks, setOrderBlocks] = useState<OB[]>([])
   const [isLandscape, setIsLandscape] = useState(false)
   const [showLandscapeControls, setShowLandscapeControls] = useState(false)
@@ -82,22 +84,56 @@ export default function Home() {
     })
     const lastTime = candles[candles.length-1].time
     const interval = candles.length > 1 ? Number(candles[1].time) - Number(candles[0].time) : 3600
-    const cutoff = lastTime - interval * 30
-    const bullishBelow = fresh.filter(o => o.type === 'bullish' && o.time >= cutoff && lastPrice > o.bottom).sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,1)
-    const bearishAbove = fresh.filter(o => o.type === 'bearish' && o.time >= cutoff && lastPrice < o.top).sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,1)
+    const cutoff = lastTime - interval * 60
+    const bullishBelow = fresh.filter(o => o.type === 'bullish' && o.time >= cutoff && lastPrice > o.bottom).sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,3)
+    const bearishAbove = fresh.filter(o => o.type === 'bearish' && o.time >= cutoff && lastPrice < o.top).sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,3)
     return [...bullishBelow, ...bearishAbove]
   }, [])
 
-  // FIX PRICE: Bybit Perp direct, fallback to Binance Perp if Bybit blocked
+  const applyLivePrice = useCallback((p: number, label: string) => {
+    if (!p || !isFinite(p)) return
+    priceRef.current = p
+    lastWsAtRef.current = Date.now()
+    setPrice(p)
+    setStatus(label)
+    const series = candleRef.current
+    const candles = candlesRef.current
+    if (series && candles.length) {
+      const last = candles[candles.length - 1]
+      const INTERVAL_SECONDS:any = { "15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400 }
+      const intervalSec = INTERVAL_SECONDS[timeframe] || 3600
+      const nowSec = Math.floor(Date.now()/1000)
+      const candleTime = Math.floor(nowSec/intervalSec)*intervalSec
+      if (candleTime === last.time) {
+        const updated = { ...last, close: p, high: Math.max(last.high, p), low: Math.min(last.low, p) }
+        candles[candles.length-1] = updated
+        series.update(updated)
+        candlesRef.current = [...candles]
+        setOrderBlocks(calcOrderBlocks(candles))
+      } else if (candleTime > last.time) {
+        const nc = { time: candleTime as any, open: p, high: p, low: p, close: p }
+        candles.push(nc)
+        series.update(nc)
+        candlesRef.current = [...candles]
+        setOrderBlocks(calcOrderBlocks(candles))
+      }
+    }
+  }, [timeframe, calcOrderBlocks])
+
+  // FIX PRICE: Bybit Perp direct, fallback to Binance Perp if Bybit blocked / hangs
   useEffect(() => {
     let ws: WebSocket | null = null
     let retry: any = null
+    let fallbackTimer: any = null
+    let pollTimer: any = null
     let useBinance = false
+    let stopped = false
     const connect = () => {
+      if (stopped) return
       try {
         if (!useBinance) {
           ws = new WebSocket('wss://stream.bybit.com/v5/public/linear')
-          ws.onopen = () => { ws?.send(JSON.stringify({ op: 'subscribe', args: ['tickers.BTCUSDT'] })) }
+          ws.onopen = () => { try { ws?.send(JSON.stringify({ op: 'subscribe', args: ['tickers.BTCUSDT'] })) } catch {} }
         } else {
           ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@ticker')
         }
@@ -108,43 +144,41 @@ export default function Home() {
             if (!useBinance) p = Number(d?.data?.lastPrice)
             else p = Number(d?.c)
             if (!p) return
-            setPrice(p)
-            setStatus(useBinance ? 'LIVE • Binance Perp' : 'LIVE • Bybit Perp')
-            const series = candleRef.current
-            const candles = candlesRef.current
-            if (series && candles.length) {
-              const last = candles[candles.length - 1]
-              const INTERVAL_SECONDS:any = { "15m":900,"30m":1800,"1h":3600,"2h":7200,"4h":14400,"12h":43200,"24h":86400 }
-              const intervalSec = INTERVAL_SECONDS[timeframe] || 3600
-              const nowSec = Math.floor(Date.now()/1000)
-              const candleTime = Math.floor(nowSec/intervalSec)*intervalSec
-              if (candleTime === last.time) {
-                const updated = { ...last, close: p, high: Math.max(last.high, p), low: Math.min(last.low, p) }
-                candles[candles.length-1] = updated
-                series.update(updated)
-                candlesRef.current = [...candles]
-                setOrderBlocks(calcOrderBlocks(candles))
-              } else if (candleTime > last.time) {
-                const nc = { time: candleTime as any, open: p, high: p, low: p, close: p }
-                candles.push(nc)
-                series.update(nc)
-                candlesRef.current = [...candles]
-                setOrderBlocks(calcOrderBlocks(candles))
-              }
-            }
+            applyLivePrice(p, useBinance ? 'LIVE • Binance Perp' : 'LIVE • Bybit Perp')
           } catch {}
         }
         ws.onclose = () => {
+          if (stopped) return
           if (!useBinance) { useBinance = true; retry = setTimeout(connect, 500) }
           else retry = setTimeout(connect, 3000)
         }
         ws.onerror = () => { try { ws?.close() } catch {} }
+        // If Bybit connects but never sends data (blocked in NG), force Binance
+        if (fallbackTimer) clearTimeout(fallbackTimer)
+        fallbackTimer = setTimeout(() => {
+          if (stopped) return
+          if (Date.now() - lastWsAtRef.current > 4000 && !useBinance) {
+            useBinance = true
+            try { ws?.close() } catch {}
+            connect()
+          }
+        }, 4500)
       } catch {}
     }
     connect()
-    return () => { if (retry) clearTimeout(retry); try { ws?.close() } catch {} }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [timeframe, calcOrderBlocks])
+    // REST backup: if WS is silent for 5s, poll Binance so price never looks frozen
+    pollTimer = setInterval(async () => {
+      if (stopped) return
+      if (Date.now() - lastWsAtRef.current < 5000) return
+      try {
+        const r = await fetch('https://fapi.binance.com/fapi/v1/ticker/price?symbol=BTCUSDT')
+        const d = await r.json()
+        const p = Number(d?.price)
+        if (p) applyLivePrice(p, 'LIVE • Binance Perp (poll)')
+      } catch {}
+    }, 3000)
+    return () => { stopped = true; if (retry) clearTimeout(retry); if (fallbackTimer) clearTimeout(fallbackTimer); if (pollTimer) clearInterval(pollTimer); try { ws?.close() } catch {} }
+  }, [applyLivePrice])
 
   useEffect(() => {
     const check = () => setIsLandscape(window.innerWidth > window.innerHeight)
@@ -306,7 +340,7 @@ export default function Home() {
       if (d.candles) {
         formatted = d.candles.map((c:any)=>({ time: Math.floor(new Date(c.time).getTime()/1000) as any, open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
         candles.setData(formatted); candlesRef.current = formatted
-        if (formatted.length) setPrice(formatted[formatted.length-1].close)
+        if (formatted.length) { setPrice(formatted[formatted.length-1].close); priceRef.current = formatted[formatted.length-1].close }
         setOrderBlocks(calcOrderBlocks(formatted))
       }
       ;(d.zones||[]).forEach((z:any)=>{
@@ -359,15 +393,29 @@ export default function Home() {
   const duplicateSelected = () => { if (selectedId == null) return; const orig = drawingsRef.current.find(d => d.id === selectedId); if (!orig) return; const interval = candlesRef.current.length > 1 ? Number(candlesRef.current[1].time) - Number(candlesRef.current[0].time) : 3600; const copy: Drawing = { id: Date.now(), type: orig.type, label: orig.label + ' (copy)', pts: orig.pts.map(p => ({ l: p.l + interval * 3, p: p.p })) }; updateDrawings([...drawingsRef.current, copy]); setSelectedId(copy.id); setInfo(`Duplicated ${orig.type} - drag it to position`) }
   const clearAllDrawings = () => { updateDrawings([]); setSelectedId(null); setInfo('All drawings cleared (all timeframes)') }
 
+  const focusOrderBlock = (ob: OB) => {
+    const chart = chartObj.current
+    if (!chart) return
+    const idx = candlesRef.current.findIndex((c:any) => Number(c.time) === Number(ob.time))
+    const total = candlesRef.current.length
+    const from = Math.max(0, (idx >= 0 ? idx : total - 50) - 10)
+    const to = Math.min(total + 5, from + 60)
+    try { chart.timeScale().setVisibleLogicalRange({ from, to }) } catch {}
+    setSelectedId(ob.id)
+    setInfo(`${ob.type === 'bullish' ? '🟢 BULL OB' : '🔴 BEAR OB'} $${Math.round(ob.bottom).toLocaleString()} — $${Math.round(ob.top).toLocaleString()} • Tap again to reset`)
+    setTick(t=>t+1)
+  }
+
   const renderOrderBlocks = () => {
     if (!showOB) return null
     return orderBlocks.map(ob => {
       const p1 = toXY2({ l: ob.time, p: ob.top })
       const p2 = toXY2({ l: ob.endTime, p: ob.bottom })
-      const y = Math.min(p1.y, p2.y); const h = Math.abs(p2.y - p1.y); const x = p1.x
+      const y = Math.min(p1.y, p2.y); const h = Math.max(8, Math.abs(p2.y - p1.y)); const x = p1.x
       const w = 110
       const isBull = ob.type === 'bullish'; const color = isBull ? '#22c55e' : '#ef4444'
-      return (<g key={ob.id}><rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={0.18} stroke={color} strokeWidth={1} strokeDasharray="4 3" /><text x={x+6} y={y+12} fill={color} fontSize={9} fontWeight="bold">{isBull ? 'BULL OB' : 'BEAR OB'}</text></g>)
+      const isSel = selectedId === ob.id
+      return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={isSel ? 0.35 : 0.18} stroke={color} strokeWidth={isSel ? 2 : 1} strokeDasharray="4 3" /><text x={x+6} y={y+12} fill={color} fontSize={9} fontWeight="bold">{isBull ? 'BULL OB' : 'BEAR OB'}</text><text x={x+6} y={y+h-4} fill={color} fontSize={8}>${Math.round(ob.bottom).toLocaleString()}</text></g>)
     })
   }
 
@@ -467,7 +515,8 @@ export default function Home() {
               <label className="flex justify-between text-sm py-1"><span>Show OB</span>
                 <button onClick={()=>setShowOB(!showOB)} className="flex items-center gap-2"><span className={`w-3 h-3 rounded-full ${showOB ? 'bg-green-500 shadow-[0_0_6px_#22c55e]' : 'bg-gray-500'}`}></span><span className="text-xs">{showOB?'ON':'OFF'}</span></button>
               </label>
-              <p className="text-xs text-gray-400">Tap dot to show. Showing {showOB ? orderBlocks.length : 0} fresh OBs.</p>
+              <p className="text-xs text-gray-400">Tap an OB box on the chart to zoom to it. Showing {showOB ? orderBlocks.length : 0} fresh OBs.</p>
+              {showOB && orderBlocks.map((ob:any)=>(<button key={ob.id} onClick={()=>focusOrderBlock(ob)} className="w-full text-left mt-2 bg-white/5 rounded-lg px-2 py-2 text-xs"><span className={ob.type==='bullish'?'text-green-400':'text-red-400'}>{ob.type==='bullish'?'🟢 BULL OB':'🔴 BEAR OB'}</span> <span>${Math.round(ob.bottom).toLocaleString()} — ${Math.round(ob.top).toLocaleString()}</span></button>))}
             </div>
             <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">📊 Patterns ({timeframe})</h2>{patterns.length===0 && <p className="text-sm text-gray-400">No strong pattern yet.</p>}{patterns.map((p:any,i:number)=>(<div key={i} className="flex justify-between py-1 border-b border-gray-800 text-sm"><span>{p.name} — Tier {p.tier}</span><span className={p.dir==='bullish'?'text-green-400':p.dir==='bearish'?'text-red-400':'text-gray-300'}>{p.dir} • ${Math.round(p.price).toLocaleString()}</span></div>))}</div>
             <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">🔔 Alert History</h2>{history.length===0 && <p className="text-sm text-gray-400">No alerts yet.</p>}{history.map((h:any,i:number)=>(<div key={i} className="flex justify-between py-2 border-b border-gray-800 text-sm"><span>{h.time} • {h.tf} • {h.type}</span><span className={h.dir==='bullish'?'text-green-400':'text-red-400'}>${Math.round(h.price).toLocaleString()} • {h.confidence}</span></div>))}</div>
@@ -478,10 +527,10 @@ export default function Home() {
         ))}
       </div>
       {showBottom ? (
-        <div className="shrink-0 bg-[#111827] mx-2 mb-2 rounded-xl p-3 max-h-[30vh] overflow-y-auto"><div className="flex justify-between items-center"><h2 className="font-bold">📅 News For The Week</h2><button onClick={()=>setShowBottom(false)} className="bg-white/10 px-2 py-1 rounded text-xs">Hide ▲</button></div><div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">{events.map((e:any,i:number)=>(<div key={i} className="py-2 border-b border-gray-800 text-sm"><div className="flex justify-between"><span className="font-bold">{e.day} {e.time} • {e.currency}</span><span className={e.impact==='HIGH'?'text-red-400':'text-yellow-400'}>{e.impact}</span></div><p className="mt-1">{e.name}</p></div>))}</div></div>
-      ) : !isLandscape ? (
+        <div className="shrink-0 bg-[#111827] mx-2 mb-2 rounded-xl p-3 max-h-[30vh] overflow-y-auto"><div className="flex justify-between items-center"><h2 className="font-bold">📅 News For The Week</h2><button onClick={()=>setShowBottom(false)} className="bg-white/10 px-2 py-1 rounded text-xs">Hide ▲</button></div>{events.length===0 && <p className="text-sm text-gray-400 mt-2">Loading events… if this stays empty, your backend /api/events is down.</p>}<div className="grid grid-cols-1 md:grid-cols-3 gap-3 mt-2">{events.map((e:any,i:number)=>(<div key={i} className="py-2 border-b border-gray-800 text-sm"><div className="flex justify-between"><span className="font-bold">{e.day} {e.time} • {e.currency}</span><span className={e.impact==='HIGH'?'text-red-400':'text-yellow-400'}>{e.impact}</span></div><p className="mt-1">{e.name}</p></div>))}</div></div>
+      ) : (
         <button onClick={()=>setShowBottom(true)} className="shrink-0 mx-2 mb-2 bg-[#111827] rounded-xl p-2 text-xs font-bold">Show Events This Week ▼</button>
-      ) : null}
+      )}
     </div>
   )
 }
