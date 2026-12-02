@@ -289,7 +289,7 @@ export default function Home() {
       timeScale: { timeVisible: true, secondsVisible: false, rightOffset: 8 },
       handleScroll: true,
       handleScale: true,
-      kineticScroll: true,
+      kineticScroll: { mouse: true, touch: true },
     })
     chartObj.current = chart
     const candles = chart.addSeries(CandlestickSeries, { upColor: '#26a69a', downColor: '#ef5350', borderVisible: false, wickUpColor: '#26a69a', wickDownColor: '#ef5350' })
