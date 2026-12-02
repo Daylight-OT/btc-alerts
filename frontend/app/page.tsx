@@ -72,7 +72,7 @@ export default function Home() {
     for (let i = 2; i < candles.length - 3; i++) {
       const c = candles[i]
       const bodyPct = Math.abs(c.close - c.open) / c.open
-      if (bodyPct < 0.002) continue // OB candle must be real, not a tiny doji
+      if (bodyPct < 0.002) continue
       const bodyTop = Math.max(c.open, c.close)
       const bodyBottom = Math.min(c.open, c.close)
       const isDown = c.close < c.open
@@ -81,34 +81,32 @@ export default function Home() {
 
       if (isDown) {
         const disp = (candles[i + 3].close - c.low) / c.low
-        if (disp < 0.02) continue // must pump 2%+ fast
+        if (disp < 0.02) continue
         candidates.push({ id: i, type: 'bullish', top: bodyTop, bottom: bodyBottom, time: c.time, endTime: lastTime, disp })
       }
       if (isUp) {
         const disp = (c.high - candles[i + 3].close) / c.high
-        if (disp < 0.02) continue // must dump 2%+ fast
+        if (disp < 0.02) continue
         candidates.push({ id: 10000 + i, type: 'bearish', top: bodyTop, bottom: bodyBottom, time: c.time, endTime: lastTime, disp })
       }
     }
 
-    // Fresh + Unmitigated: after displacement (i+4 onwards), price must NEVER close through it or touch it
     const valid = candidates.filter(o => {
       const idx = candles.findIndex((c: any) => Number(c.time) === Number(o.time))
       if (idx === -1) return false
       for (let j = idx + 4; j < candles.length; j++) {
         const c = candles[j]
         if (o.type === 'bullish') {
-          if (c.close < o.bottom) return false // broken - buyers lost
-          if (c.low <= o.top) return false // already touched - not fresh
+          if (c.close < o.bottom) return false
+          if (c.low <= o.top) return false
         } else {
-          if (c.close > o.top) return false // broken - sellers lost
-          if (c.high >= o.bottom) return false // already touched - not fresh
+          if (c.close > o.top) return false
+          if (c.high >= o.bottom) return false
         }
       }
       return true
     })
 
-    // Most significant = strongest displacement, then closest to price
     const pickBest = (type: 'bullish' | 'bearish') => {
       const list = valid.filter(o => o.type === type)
       if (!list.length) return null
@@ -131,18 +129,21 @@ export default function Home() {
     return out
   }, [])
 
-  // PRICE: Bybit PERP ONLY - BTCUSDT linear, same as Bybit trading app. No Binance, No Spot.
+  // PRICE: FIXED - Binance Futures PERP FIRST, Bybit as fallback.
+  // Old code was Bybit ONLY, so if Bybit blocked you, price froze.
+  // Binance Futures = same Perp price as Bybit app, works from most locations.
   useEffect(() => {
     let ws: WebSocket | null = null
     let retry: any = null
     let poll: any = null
     let stopped = false
+    let useBybit = false
     const applyPrice = (p: number) => {
       if (!p || !isFinite(p)) return
       lastWsAtRef.current = Date.now()
       priceRef.current = p
       setPrice(p)
-      setStatus('LIVE • Bybit Perp')
+      setStatus(useBybit ? 'LIVE • Bybit Perp (fallback)' : 'LIVE • Binance Futures Perp')
       const series = candleRef.current
       const candles = candlesRef.current
       if (series && candles.length) {
@@ -166,6 +167,29 @@ export default function Home() {
     const connect = () => {
       if (stopped) return
       try {
+        // 1. Binance Futures Perp trade stream - primary
+        if (!useBybit) {
+          ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@trade')
+          ws.onmessage = (e) => {
+            try {
+              const d = JSON.parse(e.data)
+              const p = Number(d?.p)
+              if (p) applyPrice(p)
+            } catch {}
+          }
+          ws.onclose = () => {
+            // If Binance WS closes without ever giving a price, try Bybit once
+            if (!stopped && Date.now() - lastWsAtRef.current > 5000) {
+              useBybit = true
+              retry = setTimeout(connect, 1000)
+            } else if (!stopped) {
+              retry = setTimeout(connect, 1000)
+            }
+          }
+          ws.onerror = () => { try { ws?.close() } catch {} }
+          return
+        }
+        // 2. Bybit Perp - fallback only
         ws = new WebSocket('wss://stream.bybit.com/v5/public/linear')
         ws.onopen = () => { try { ws?.send(JSON.stringify({ op: 'subscribe', args: ['tickers.BTCUSDT'] })) } catch {} }
         ws.onmessage = (e) => {
@@ -183,11 +207,18 @@ export default function Home() {
     poll = setInterval(async () => {
       if (stopped) return
       if (Date.now() - lastWsAtRef.current < 2000) return
+      // Poll fallback: Binance Futures first, then Bybit
+      try {
+        const r = await fetch('https://fapi.binance.com/fapi/v1/ticker/price?symbol=BTCUSDT')
+        const d = await r.json()
+        const p = Number(d?.price)
+        if (p) { useBybit = false; applyPrice(p); return }
+      } catch {}
       try {
         const r = await fetch('https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT')
         const d = await r.json()
         const p = Number(d?.result?.list?.[0]?.lastPrice)
-        if (p) applyPrice(p)
+        if (p) { useBybit = true; applyPrice(p) }
       } catch {}
     }, 1000)
     return () => { stopped = true; if (retry) clearTimeout(retry); if (poll) clearInterval(poll); try { ws?.close() } catch {} }
@@ -348,7 +379,7 @@ export default function Home() {
     // @ts-ignore
     if (candles.priceScale) candles.priceScale().subscribeVisiblePriceRangeChange?.(()=>setTick(t=>t+1))
     fetch(`${API}/api/zones?interval=${timeframe}`).then(r=>r.json()).then(d=>{
-      setZones(d.zones||[]); setPatterns(d.patterns||[]); setStatus('LIVE • Bybit Perp')
+      setZones(d.zones||[]); setPatterns(d.patterns||[]); setStatus('LIVE • Binance Futures Perp')
       if (d.alerts) d.alerts.forEach(pushAlert)
       if (d.candles) {
         formatted = d.candles.map((c:any)=>({ time: Math.floor(new Date(c.time).getTime()/1000) as any, open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
