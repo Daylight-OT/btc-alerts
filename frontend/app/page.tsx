@@ -9,6 +9,33 @@ type Pt = { l: number, p: number }
 type Drawing = { id: number, type: Tool, pts: Pt[], label: string }
 type OB = { id: number, type: 'bullish' | 'bearish', top: number, bottom: number, time: number, endTime: number }
 
+const strengthScore = (s: string) => s === 'strong' ? 3 : s === 'medium' ? 2 : 1
+
+// LOCKED ZONES: keep strongest, only replace if strictly stronger or broken
+function mergeLockedZones(prev: any[], incoming: any[], price: number) {
+  if (!prev || prev.length === 0) return incoming
+  if (!incoming || incoming.length === 0) return prev
+  const pickBest = (list: any[]) => list.sort((a,b) => strengthScore(b.strength) - strengthScore(a.strength))[0]
+  const lockedSupply = pickBest(prev.filter(z => z.type === 'supply'))
+  const lockedDemand = pickBest(prev.filter(z => z.type === 'demand'))
+  const newSupply = pickBest(incoming.filter(z => z.type === 'supply'))
+  const newDemand = pickBest(incoming.filter(z => z.type === 'demand'))
+  const pick = (locked: any, fresh: any, isSupply: boolean) => {
+    if (!locked) return fresh
+    if (!fresh) return locked
+    const broken = isSupply ? price > Number(locked.top) : price < Number(locked.bottom)
+    if (broken) return fresh
+    if (strengthScore(fresh.strength) > strengthScore(locked.strength)) return fresh
+    return locked
+  }
+  const out = []
+  const s = pick(lockedSupply, newSupply, true)
+  const d = pick(lockedDemand, newDemand, false)
+  if (s) out.push(s)
+  if (d) out.push(d)
+  return out
+}
+
 export default function Home() {
   const [price, setPrice] = useState(0)
   const [zones, setZones] = useState<any[]>([])
@@ -47,6 +74,7 @@ export default function Home() {
   const [orderBlocks, setOrderBlocks] = useState<OB[]>([])
   const [isLandscape, setIsLandscape] = useState(false)
   const [showLandscapeControls, setShowLandscapeControls] = useState(false)
+  const lockedZonesRef = useRef<any[]>([])
   const [history, setHistory] = useState<any[]>(() => {
     if (typeof window === 'undefined') return []
     try { return JSON.parse(localStorage.getItem("alertHistory") || "[]") } catch { return [] }
@@ -59,7 +87,6 @@ export default function Home() {
     { horizon: '24h', trend: 'UP', conf: 58 },
   ])
 
-  // OB FILTERED: Only most significant, fresh, unmitigated OBs - max 1 Bull + 1 Bear
   const calcOrderBlocks = useCallback((candles: any[]) => {
     if (candles.length < 15) return []
     const lastPrice = candles[candles.length - 1].close
@@ -68,7 +95,6 @@ export default function Home() {
     const cutoff = lastTime - interval * 60
     type ScoredOB = OB & { disp: number }
     const candidates: ScoredOB[] = []
-
     for (let i = 2; i < candles.length - 3; i++) {
       const c = candles[i]
       const bodyPct = Math.abs(c.close - c.open) / c.open
@@ -78,7 +104,6 @@ export default function Home() {
       const isDown = c.close < c.open
       const isUp = c.close > c.open
       if (c.time < cutoff) continue
-
       if (isDown) {
         const disp = (candles[i + 3].close - c.low) / c.low
         if (disp < 0.02) continue
@@ -90,7 +115,6 @@ export default function Home() {
         candidates.push({ id: 10000 + i, type: 'bearish', top: bodyTop, bottom: bodyBottom, time: c.time, endTime: lastTime, disp })
       }
     }
-
     const valid = candidates.filter(o => {
       const idx = candles.findIndex((c: any) => Number(c.time) === Number(o.time))
       if (idx === -1) return false
@@ -106,7 +130,6 @@ export default function Home() {
       }
       return true
     })
-
     const pickBest = (type: 'bullish' | 'bearish') => {
       const list = valid.filter(o => o.type === type)
       if (!list.length) return null
@@ -120,7 +143,6 @@ export default function Home() {
         return above.sort((a, b) => (b.disp - a.disp) || (Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)))[0]
       }
     }
-
     const bestBull = pickBest('bullish')
     const bestBear = pickBest('bearish')
     const out: OB[] = []
@@ -129,9 +151,6 @@ export default function Home() {
     return out
   }, [])
 
-  // PRICE: FIXED - Binance Futures PERP FIRST, Bybit as fallback.
-  // Old code was Bybit ONLY, so if Bybit blocked you, price froze.
-  // Binance Futures = same Perp price as Bybit app, works from most locations.
   useEffect(() => {
     let ws: WebSocket | null = null
     let retry: any = null
@@ -167,7 +186,6 @@ export default function Home() {
     const connect = () => {
       if (stopped) return
       try {
-        // 1. Binance Futures Perp trade stream - primary
         if (!useBybit) {
           ws = new WebSocket('wss://fstream.binance.com/ws/btcusdt@trade')
           ws.onmessage = (e) => {
@@ -178,7 +196,6 @@ export default function Home() {
             } catch {}
           }
           ws.onclose = () => {
-            // If Binance WS closes without ever giving a price, try Bybit once
             if (!stopped && Date.now() - lastWsAtRef.current > 5000) {
               useBybit = true
               retry = setTimeout(connect, 1000)
@@ -189,7 +206,6 @@ export default function Home() {
           ws.onerror = () => { try { ws?.close() } catch {} }
           return
         }
-        // 2. Bybit Perp - fallback only
         ws = new WebSocket('wss://stream.bybit.com/v5/public/linear')
         ws.onopen = () => { try { ws?.send(JSON.stringify({ op: 'subscribe', args: ['tickers.BTCUSDT'] })) } catch {} }
         ws.onmessage = (e) => {
@@ -207,7 +223,6 @@ export default function Home() {
     poll = setInterval(async () => {
       if (stopped) return
       if (Date.now() - lastWsAtRef.current < 2000) return
-      // Poll fallback: Binance Futures first, then Bybit
       try {
         const r = await fetch('https://fapi.binance.com/fapi/v1/ticker/price?symbol=BTCUSDT')
         const d = await r.json()
@@ -379,7 +394,11 @@ export default function Home() {
     // @ts-ignore
     if (candles.priceScale) candles.priceScale().subscribeVisiblePriceRangeChange?.(()=>setTick(t=>t+1))
     fetch(`${API}/api/zones?interval=${timeframe}`).then(r=>r.json()).then(d=>{
-      setZones(d.zones||[]); setPatterns(d.patterns||[]); setStatus('LIVE • Binance Futures Perp')
+      // FIXED: lock zones + draw 1 line per zone, not 3
+      const currentPrice = d.current_price || priceRef.current
+      const locked = mergeLockedZones(lockedZonesRef.current, d.zones || [], currentPrice)
+      lockedZonesRef.current = locked
+      setZones(locked); setPatterns(d.patterns||[]); setStatus('LIVE • Binance Futures Perp')
       if (d.alerts) d.alerts.forEach(pushAlert)
       if (d.candles) {
         formatted = d.candles.map((c:any)=>({ time: Math.floor(new Date(c.time).getTime()/1000) as any, open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
@@ -387,12 +406,12 @@ export default function Home() {
         if (formatted.length) { setPrice(formatted[formatted.length-1].close); priceRef.current = formatted[formatted.length-1].close }
         setOrderBlocks(calcOrderBlocks(formatted))
       }
-      ;(d.zones||[]).forEach((z:any)=>{
-        const color = z.type==='demand' ? '#22c55e' : '#ef4444'
+      ;(locked||[]).forEach((z:any)=>{
+        const isSupply = z.type === 'supply'
+        const color = isSupply ? '#ef4444' : '#22c55e'
         const mid = (Number(z.top)+Number(z.bottom))/2
-        candles.createPriceLine({ price: Number(z.top), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: '' })
-        candles.createPriceLine({ price: Number(z.bottom), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: '' })
-        candles.createPriceLine({ price: mid, color, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: `${z.type.toUpperCase()} $${Math.round(mid).toLocaleString()} • ${z.strength}` })
+        // ONLY 1 line per zone - solid, thick, with clear label on price axis
+        candles.createPriceLine({ price: mid, color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${isSupply ? 'SUPPLY' : 'DEMAND'} $${Math.round(mid).toLocaleString()} • ${z.strength}` })
       })
       setTick(t=>t+1)
     }).catch(()=>setStatus('Backend offline'))
@@ -446,7 +465,7 @@ export default function Home() {
     const to = Math.min(total + 5, from + 60)
     try { chart.timeScale().setVisibleLogicalRange({ from, to }) } catch {}
     setSelectedId(ob.id)
-    setInfo(`${ob.type === 'bullish' ? '🟢 BULL OB' : '🔴 BEAR OB'} $${Math.round(ob.bottom).toLocaleString()} — $${Math.round(ob.top).toLocaleString()} • Tap again to reset`)
+    setInfo(`${ob.type === 'bullish' ? '🟡 BULL OB' : '🟠 BEAR OB'} $${Math.round(ob.bottom).toLocaleString()} — $${Math.round(ob.top).toLocaleString()} • Tap again to reset`)
     setTick(t=>t+1)
   }
 
@@ -460,9 +479,14 @@ export default function Home() {
       const w = Math.max(40, pEnd.x - pTop.x)
       const y = Math.min(pTop.y, pBot.y)
       const h = Math.max(8, Math.abs(pBot.y - pTop.y))
-      const isBull = ob.type === 'bullish'; const color = isBull ? '#22c55e' : '#ef4444'
+      const isBull = ob.type === 'bullish'
+      // FIXED: OB colours DIFFERENT from Supply/Demand
+      // Bull OB = lime/yellow, Bear OB = orange - never same as Demand green / Supply red
+      const color = isBull ? '#a3e635' : '#fb923c'
       const isSel = selectedId === ob.id
-      return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={isSel ? 0.35 : 0.18} stroke={color} strokeWidth={isSel ? 2 : 1} strokeDasharray="4 3" /><text x={x+6} y={y+12} fill={color} fontSize={9} fontWeight="bold">{isBull ? 'BULL OB' : 'BEAR OB'}</text><text x={x+6} y={y+h-4} fill={color} fontSize={8}>${Math.round(ob.bottom).toLocaleString()}</text></g>)
+      const label = isBull ? 'BULL OB' : 'BEAR OB'
+      const labelW = label.length * 7 + 14
+      return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={isSel ? 0.28 : 0.12} stroke={color} strokeWidth={isSel ? 2 : 1.2} strokeDasharray="6 4" /><rect x={x+4} y={y+4} width={labelW} height={16} rx={8} fill="#000000" fillOpacity={0.85} /><text x={x+11} y={y+15} fill={color} fontSize={10} fontWeight="bold">{label}</text><rect x={x+4} y={y+h-18} width={64} height={14} rx={7} fill="#000000" fillOpacity={0.75} /><text x={x+10} y={y+h-8} fill="#ffffff" fontSize={9} fontWeight="bold">${Math.round(ob.bottom).toLocaleString()}</text></g>)
     })
   }
 
@@ -563,7 +587,7 @@ export default function Home() {
                 <button onClick={()=>setShowOB(!showOB)} className="flex items-center gap-2"><span className={`w-3 h-3 rounded-full ${showOB ? 'bg-green-500 shadow-[0_0_6px_#22c55e]' : 'bg-gray-500'}`}></span><span className="text-xs">{showOB?'ON':'OFF'}</span></button>
               </label>
               <p className="text-xs text-gray-400">Tap an OB box on the chart to zoom to it. Showing {showOB ? orderBlocks.length : 0} fresh OBs.</p>
-              {showOB && orderBlocks.map((ob:any)=>(<button key={ob.id} onClick={()=>focusOrderBlock(ob)} className="w-full text-left mt-2 bg-white/5 rounded-lg px-2 py-2 text-xs"><span className={ob.type==='bullish'?'text-green-400':'text-red-400'}>{ob.type==='bullish'?'🟢 BULL OB':'🔴 BEAR OB'}</span> <span>${Math.round(ob.bottom).toLocaleString()} — ${Math.round(ob.top).toLocaleString()}</span></button>))}
+              {showOB && orderBlocks.map((ob:any)=>(<button key={ob.id} onClick={()=>focusOrderBlock(ob)} className="w-full text-left mt-2 bg-white/5 rounded-lg px-2 py-2 text-xs"><span className={ob.type==='bullish'?'text-[#a3e635]':'text-[#fb923c]'}>{ob.type==='bullish'?'🟡 BULL OB':'🟠 BEAR OB'}</span> <span>${Math.round(ob.bottom).toLocaleString()} — ${Math.round(ob.top).toLocaleString()}</span></button>))}
             </div>
             <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">📊 Patterns ({timeframe})</h2>{patterns.length===0 && <p className="text-sm text-gray-400">No strong pattern yet.</p>}{patterns.map((p:any,i:number)=>(<div key={i} className="flex justify-between py-1 border-b border-gray-800 text-sm"><span>{p.name} — Tier {p.tier}</span><span className={p.dir==='bullish'?'text-green-400':p.dir==='bearish'?'text-red-400':'text-gray-300'}>{p.dir} • ${Math.round(p.price).toLocaleString()}</span></div>))}</div>
             <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-3">🔔 Alert History</h2>{history.length===0 && <p className="text-sm text-gray-400">No alerts yet.</p>}{history.map((h:any,i:number)=>(<div key={i} className="flex justify-between py-2 border-b border-gray-800 text-sm"><span>{h.time} • {h.tf} • {h.type}</span><span className={h.dir==='bullish'?'text-green-400':'text-red-400'}>${Math.round(h.price).toLocaleString()} • {h.confidence}</span></div>))}</div>
