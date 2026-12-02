@@ -41,11 +41,15 @@ export default function Home() {
   const candlesRef = useRef<any[]>([])
   const hasLoadedGlobalRef = useRef(false)
 
-  // NEW: TradingView layout
+  // TradingView layout
   const [showTopBar, setShowTopBar] = useState(true)
   const [showForecast, setShowForecast] = useState(false)
   const [showOB, setShowOB] = useState(true)
   const [orderBlocks, setOrderBlocks] = useState<OB[]>([])
+
+  // NEW: Landscape fullscreen
+  const [isLandscape, setIsLandscape] = useState(false)
+  const [showLandscapeControls, setShowLandscapeControls] = useState(false)
 
   const [history, setHistory] = useState<any[]>(() => {
     if (typeof window === 'undefined') return []
@@ -59,7 +63,7 @@ export default function Home() {
     { horizon: '24h', trend: 'UP', conf: 58 },
   ])
 
-  // NEW: Detect Order Blocks from candles - BOTH directions
+  // Detect Order Blocks - BOTH, only nearest 1 each to stop overlap
   const calcOrderBlocks = useCallback((candles: any[]) => {
     if (candles.length < 10) return []
     const obs: OB[] = []
@@ -67,14 +71,12 @@ export default function Home() {
       const c = candles[i]
       const isDown = c.close < c.open
       const isUp = c.close > c.open
-      // Bullish OB: last DOWN candle before strong UP move
       if (isDown) {
         const move = (candles[i+3].close - c.low) / c.low
         if (move > 0.015) {
           obs.push({ id: i, type: 'bullish', top: c.high, bottom: c.low, time: c.time, endTime: candles[candles.length-1].time })
         }
       }
-      // Bearish OB: last UP candle before strong DOWN move
       if (isUp) {
         const move = (c.high - candles[i+3].close) / c.high
         if (move > 0.015) {
@@ -82,16 +84,35 @@ export default function Home() {
         }
       }
     }
-    // Keep only fresh last 4 of each, remove mitigated (price broke through)
     const lastPrice = candles[candles.length-1].close
     const fresh = obs.filter(o => {
-      if (o.type === 'bullish') return lastPrice > o.bottom // not broken
+      if (o.type === 'bullish') return lastPrice > o.bottom
       return lastPrice < o.top
     })
-    const bullish = fresh.filter(o=>o.type==='bullish').slice(-3)
-    const bearish = fresh.filter(o=>o.type==='bearish').slice(-3)
+    // FIX: only nearest 1 each - no overlap
+    const bullish = fresh.filter(o=>o.type==='bullish').sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,1)
+    const bearish = fresh.filter(o=>o.type==='bearish').sort((a,b)=> Math.abs(lastPrice - a.top) - Math.abs(lastPrice - b.top)).slice(0,1)
     return [...bullish, ...bearish]
   }, [])
+
+  // Landscape detection
+  useEffect(() => {
+    const check = () => setIsLandscape(window.innerWidth > window.innerHeight)
+    check()
+    window.addEventListener('resize', check)
+    window.addEventListener('orientationchange', check)
+    return () => {
+      window.removeEventListener('resize', check)
+      window.removeEventListener('orientationchange', check)
+    }
+  }, [])
+
+  // Auto-hide landscape controls after 3s
+  useEffect(() => {
+    if (!showLandscapeControls) return
+    const t = setTimeout(() => setShowLandscapeControls(false), 3000)
+    return () => clearTimeout(t)
+  }, [showLandscapeControls])
 
   useEffect(() => { fetch(`${API}/api/events`).then(r=>r.json()).then(d=>setEvents(d.events||[])).catch(()=>{}) }, [])
   const pushAlert = (a:any) => {
@@ -232,7 +253,6 @@ export default function Home() {
   }, [tool])
   useEffect(() => { magnetRef.current = magnet }, [magnet])
 
-  // NEW: ResizeObserver now fills parent height (TradingView style)
   useEffect(() => {
     if (!chartRef.current) return
     const ro = new ResizeObserver(() => {
@@ -242,7 +262,7 @@ export default function Home() {
     ro.observe(chartRef.current)
     const t = setTimeout(()=>setTick(x=>x+1), 80)
     return () => { ro.disconnect(); clearTimeout(t) }
-  }, [showRight, showBottom, showDrawPanel, showTopBar])
+  }, [showRight, showBottom, showDrawPanel, showTopBar, isLandscape, showLandscapeControls])
 
   useEffect(() => {
     if (!chartRef.current) return
@@ -415,7 +435,6 @@ export default function Home() {
     updateDrawings([]); setSelectedId(null); setInfo('All drawings cleared (all timeframes)')
   }
 
-  // NEW: Render Order Blocks as boxes on chart
   const renderOrderBlocks = () => {
     if (!showOB) return null
     return orderBlocks.map(ob => {
@@ -430,7 +449,7 @@ export default function Home() {
       return (
         <g key={ob.id}>
           <rect x={x} y={y} width={w} height={h} fill={color} fillOpacity={0.18} stroke={color} strokeWidth={1} strokeDasharray="4 3" />
-          <text x={x+6} y={y+14} fill={color} fontSize={10} fontWeight="bold">{isBull ? 'BULL OB' : 'BEAR OB'}</text>
+          <text x={x+6} y={y+12} fill={color} fontSize={9} fontWeight="bold">{isBull ? 'BULL OB' : 'BEAR OB'}</text>
         </g>
       )
     })
@@ -514,31 +533,39 @@ export default function Home() {
   ]
 
   return (
-    <div className="h-[100dvh] flex flex-col bg-[#0a0e17] text-white overflow-hidden">
-      {/* COLLAPSIBLE TOP BAR */}
-      {showTopBar ? (
-        <header className="shrink-0 flex justify-between items-center px-3 py-2 border-b border-white/10">
-          <h1 className="text-base font-bold truncate">BTC Live ⚡ <span className="text-green-400">${price.toLocaleString()}</span></h1>
-          <div className="flex gap-2 items-center">
-            <span className={`w-2 h-2 rounded-full animate-pulse ${status==='LIVE'?'bg-green-500':'bg-yellow-500'}`}></span>
-            <span className="text-xs">{status}</span>
-            <button onClick={()=>setShowTopBar(false)} className="bg-white/10 w-7 h-7 rounded-full text-xs">v</button>
+    <div className="h-[100dvh] flex flex-col bg-[#0a0e17] text-white overflow-hidden relative">
+      {/* TOP BAR + TIMEFRAMES - hidden in landscape unless tapped */}
+      {(!isLandscape || showLandscapeControls) && (
+        <>
+          {showTopBar ? (
+            <header className="shrink-0 flex justify-between items-center px-3 py-2 border-b border-white/10">
+              <h1 className="text-base font-bold truncate">BTC Live ⚡ <span className="text-green-400">${price.toLocaleString()}</span></h1>
+              <div className="flex gap-2 items-center">
+                <span className={`w-2 h-2 rounded-full animate-pulse ${status==='LIVE'?'bg-green-500':'bg-yellow-500'}`}></span>
+                <span className="text-xs">{status}</span>
+                <button onClick={()=>setShowTopBar(false)} className="bg-white/10 w-7 h-7 rounded-full text-xs">v</button>
+              </div>
+            </header>
+          ) : (
+            <button onClick={()=>setShowTopBar(true)} className="absolute top-2 left-1/2 -translate-x-1/2 z-30 bg-black/70 border border-white/20 w-7 h-7 rounded-full text-xs">^</button>
+          )}
+          <div className="shrink-0 flex gap-1 px-2 py-1.5 overflow-x-auto">
+            {TIMEFRAMES.map(tf=>(<button key={tf} onClick={()=>setTimeframe(tf)} className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-bold ${timeframe===tf?"bg-orange-500 text-black":"bg-white/10 text-white/70"}`}>{tf.toUpperCase()}</button>))}
+            <button onClick={()=>setMagnet(!magnet)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${magnet?'bg-orange-500 text-black':'bg-white/10'}`}>🧲 {magnet?'ON':'OFF'}</button>
+            <button onClick={()=>setShowOB(!showOB)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${showOB?'bg-green-600':'bg-white/10'}`}>OB {showOB?'ON':'OFF'}</button>
+            <button onClick={()=>{ if(document.fullscreenElement) document.exitFullscreen(); else (document.documentElement as any).requestFullscreen?.() }} className="shrink-0 px-3 py-1.5 rounded-full font-bold text-xs bg-white/10">⛶ Fullscreen</button>
+            <span className="text-xs text-white/50 self-center ml-1 whitespace-nowrap">Drawings: {drawings.length} • Global</span>
           </div>
-        </header>
-      ) : (
-        <button onClick={()=>setShowTopBar(true)} className="absolute top-2 left-1/2 -translate-x-1/2 z-30 bg-black/70 border border-white/20 w-7 h-7 rounded-full text-xs">^</button>
+        </>
       )}
 
-      {/* Timeframes + Magnet - compact row */}
-      <div className="shrink-0 flex gap-1 px-2 py-1.5 overflow-x-auto">
-        {TIMEFRAMES.map(tf=>(<button key={tf} onClick={()=>setTimeframe(tf)} className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-bold ${timeframe===tf?"bg-orange-500 text-black":"bg-white/10 text-white/70"}`}>{tf.toUpperCase()}</button>))}
-        <button onClick={()=>setMagnet(!magnet)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${magnet?'bg-orange-500 text-black':'bg-white/10'}`}>🧲 {magnet?'ON':'OFF'}</button>
-        <button onClick={()=>setShowOB(!showOB)} className={`shrink-0 px-3 py-1.5 rounded-full font-bold text-xs ${showOB?'bg-green-600':'bg-white/10'}`}>OB {showOB?'ON':'OFF'}</button>
-        <span className="text-xs text-white/50 self-center ml-1 whitespace-nowrap">Drawings: {drawings.length} • Global</span>
-      </div>
+      {/* In landscape, tap to show controls */}
+      {isLandscape && !showLandscapeControls && (
+        <button onClick={()=>setShowLandscapeControls(true)} className="absolute top-2 right-2 z-40 bg-black/70 border border-white/20 rounded-full w-9 h-9 text-sm">⋯</button>
+      )}
 
       <div className="flex-1 flex gap-2 px-2 pb-2 min-h-0">
-        {showDrawPanel ? (
+        {(!isLandscape || showLandscapeControls) && (showDrawPanel ? (
           <div className="w-[260px] shrink-0 bg-[#1a1a1a] rounded-xl p-3 overflow-y-auto">
             <div className="flex justify-between items-center mb-3"><h2 className="font-bold text-lg">Drawings</h2><button onClick={()=>setShowDrawPanel(false)} className="text-xs bg-white/10 px-2 py-1 rounded">◀ Hide</button></div>
             {DRAW_GROUPS.map(g=>(
@@ -566,9 +593,8 @@ export default function Home() {
           </div>
         ) : (
           <button onClick={()=>setShowDrawPanel(true)} className="bg-[#1a1a1a] rounded-xl px-2 py-4 h-fit sticky top-4 text-xs font-bold shrink-0">▶<br/>D<br/>R<br/>A<br/>W</button>
-        )}
+        ))}
 
-        {/* MAIN CHART - fills all remaining height like TradingView */}
         <div className="flex-1 flex flex-col min-w-0 bg-[#111827] rounded-xl overflow-hidden relative">
           <div className="flex-1 relative min-h-0">
             <div ref={chartRef} className="absolute inset-0" onClick={()=>{ if (tool==='cross') setSelectedId(null) }} />
@@ -583,26 +609,27 @@ export default function Home() {
               </svg>
             )}
 
-            {/* SMALL BTC FORECAST PILL - replaces big box */}
-            <div className="absolute top-2 left-2 z-20">
-              <button onClick={()=>setShowForecast(!showForecast)} className="bg-black/80 border border-white/20 backdrop-blur rounded-full px-3 py-1.5 text-xs font-bold flex gap-1 items-center">
-                <span className="text-green-400">▲</span> BTC Bullish 58% <span>{showForecast?'▲':'▼'}</span>
-              </button>
-              {showForecast && (
-                <div className="mt-1 bg-black/90 border border-white/20 rounded-xl p-3 w-[190px] text-xs">
-                  <p className="font-bold mb-2">24H Forecast</p>
-                  {forecast.map(f=>(<div key={f.horizon} className="flex justify-between py-1 border-b border-white/10"><span>{f.horizon}</span><span className={f.trend==='UP'?'text-green-400':'text-red-400'}>{f.trend}</span><span>{f.conf}%</span></div>))}
-                  <p className="text-white/50 mt-2">{info}</p>
-                </div>
-              )}
-            </div>
+            {/* SMALL FORECAST PILL - hide in landscape unless controls shown, to give max space */}
+            {(!isLandscape || showLandscapeControls) && (
+              <div className="absolute top-2 left-2 z-20">
+                <button onClick={()=>setShowForecast(!showForecast)} className="bg-black/80 border border-white/20 backdrop-blur rounded-full px-3 py-1.5 text-xs font-bold flex gap-1 items-center">
+                  <span className="text-green-400">▲</span> BTC Bullish 58% <span>{showForecast?'▲':'▼'}</span>
+                </button>
+                {showForecast && (
+                  <div className="mt-1 bg-black/90 border border-white/20 rounded-xl p-3 w-[190px] text-xs">
+                    <p className="font-bold mb-2">24H Forecast</p>
+                    {forecast.map(f=>(<div key={f.horizon} className="flex justify-between py-1 border-b border-white/10"><span>{f.horizon}</span><span className={f.trend==='UP'?'text-green-400':'text-red-400'}>{f.trend}</span><span>{f.conf}%</span></div>))}
+                    <p className="text-white/50 mt-2">{info}</p>
+                  </div>
+                )}
+              </div>
+            )}
 
-            {/* Active tool hint - small overlay */}
-            <div className="absolute bottom-2 left-2 z-20 bg-black/70 rounded-full px-3 py-1 text-[11px] max-w-[80%] truncate">{tool.toUpperCase()} — {hint || 'Pan / Zoom'} • {info}</div>
+            {!isLandscape && <div className="absolute bottom-2 left-2 z-20 bg-black/70 rounded-full px-3 py-1 text-[11px] max-w-[80%] truncate">{tool.toUpperCase()} — {hint || 'Pan / Zoom'} • {info}</div>}
           </div>
         </div>
 
-        {showRight ? (
+        {(!isLandscape || showLandscapeControls) && (showRight ? (
           <div className="w-[320px] shrink-0 flex flex-col gap-4 overflow-y-auto">
             <button onClick={()=>setShowRight(false)} className="self-end bg-white/10 px-2 py-1 rounded text-xs">Hide Panel ▶</button>
             <div className="bg-[#111827] rounded-xl p-4"><h2 className="font-bold mb-2">Order Blocks</h2>
@@ -624,10 +651,10 @@ export default function Home() {
           </div>
         ) : (
           <button onClick={()=>setShowRight(true)} className="bg-[#111827] rounded-xl px-2 py-4 h-fit sticky top-4 text-xs font-bold shrink-0">◀<br/>P<br/>A<br/>N<br/>E<br/>L</button>
-        )}
+        ))}
       </div>
 
-      {/* Bottom events - collapsed by default to save space */}
+      {/* Bottom events - hidden in landscape */}
       {showBottom ? (
         <div className="shrink-0 bg-[#111827] mx-2 mb-2 rounded-xl p-3 max-h-[30vh] overflow-y-auto">
           <div className="flex justify-between items-center"><h2 className="font-bold">📅 News For The Week</h2><button onClick={()=>setShowBottom(false)} className="bg-white/10 px-2 py-1 rounded text-xs">Hide ▲</button></div>
@@ -637,9 +664,9 @@ export default function Home() {
           ))}
           </div>
         </div>
-      ) : (
+      ) : !isLandscape ? (
         <button onClick={()=>setShowBottom(true)} className="shrink-0 mx-2 mb-2 bg-[#111827] rounded-xl p-2 text-xs font-bold">Show Events This Week ▼</button>
-      )}
+      ) : null}
     </div>
   )
 }
