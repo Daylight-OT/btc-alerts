@@ -418,7 +418,13 @@ export default function Home() {
         if (formatted.length) { setPrice(formatted[formatted.length-1].close); priceRef.current = formatted[formatted.length-1].close }
         setOrderBlocks(calcOrderBlocks(formatted))
       }
-      // Zones are drawn as BOXES in renderZones() overlay, not as single lines, so you keep top/bottom for SL
+      // FIXED: Zones = NATIVE price lines (glued to price, never float). Top + Bottom = box range for SL.
+      ;(locked||[]).forEach((z:any)=>{
+        const isSupply = z.type === 'supply'
+        const color = isSupply ? '#ef4444' : '#22c55e'
+        candles.createPriceLine({ price: Number(z.top), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${isSupply ? 'SUPPLY TOP • SL' : 'DEMAND TOP'} $${Math.round(Number(z.top)).toLocaleString()}` })
+        candles.createPriceLine({ price: Number(z.bottom), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${isSupply ? 'SUPPLY BOT' : 'DEMAND BOT • SL'} $${Math.round(Number(z.bottom)).toLocaleString()} • ${z.strength}` })
+      })
       setTick(t=>t+1)
     }).catch(()=>setStatus('Backend offline'))
     return () => { chart.remove() }
@@ -475,32 +481,6 @@ export default function Home() {
     setTick(t=>t+1)
   }
 
-  const renderZones = () => {
-    if (!zones.length) return null
-    const chartW = chartRef.current?.clientWidth || 800
-    const w = Math.max(100, chartW - 70)
-    return zones.map((z: any, i: number) => {
-      const pTop = toXY2({ l: candlesRef.current[0]?.time || 0, p: Number(z.top) })
-      const pBot = toXY2({ l: candlesRef.current[0]?.time || 0, p: Number(z.bottom) })
-      const y = Math.min(pTop.y, pBot.y)
-      const h = Math.max(12, Math.abs(pBot.y - pTop.y))
-      const isSupply = z.type === 'supply'
-      const color = isSupply ? '#ef4444' : '#22c55e'
-      const mid = (Number(z.top) + Number(z.bottom)) / 2
-      const sl = isSupply ? Number(z.top) : Number(z.bottom)
-      const label = `${isSupply ? 'SUPPLY' : 'DEMAND'} $${Math.round(mid).toLocaleString()} • ${z.strength} • SL $${Math.round(sl).toLocaleString()}`
-      const labelW = Math.min(w - 8, label.length * 6.2 + 16)
-      return (
-        <g key={`zone-${i}`}>
-          <rect x={0} y={y} width={w} height={h} fill={color} fillOpacity={0.16} stroke={color} strokeWidth={1.5} />
-          <rect x={w - labelW - 2} y={y + 2} width={labelW} height={16} rx={8} fill={color} />
-          <text x={w - labelW + 6} y={y + 14} fill="#ffffff" fontSize={10} fontWeight="bold">{label}</text>
-          <text x={6} y={y + 14} fill={color} fontSize={10} fontWeight="bold">${Math.round(Number(z.bottom)).toLocaleString()} - ${Math.round(Number(z.top)).toLocaleString()}</text>
-        </g>
-      )
-    })
-  }
-
   const renderOrderBlocks = () => {
     if (!showOB) return null
     return orderBlocks.map(ob => {
@@ -516,7 +496,8 @@ export default function Home() {
       const isSel = selectedId === ob.id
       const label = isBull ? 'BULL OB' : 'BEAR OB'
       const labelW = label.length * 7 + 14
-      return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill="#000000" fillOpacity={isSel ? 0.85 : 0.65} stroke="#ffffff" strokeWidth={isSel ? 2 : 1.5} strokeDasharray="6 4" /><rect x={x+4} y={y+4} width={labelW} height={16} rx={8} fill="#000000" fillOpacity={0.9} stroke="#ffffff" strokeWidth={0.8} /><text x={x+11} y={y+15} fill={labelColor} fontSize={10} fontWeight="bold">{label}</text><rect x={x+4} y={y+h-18} width={64} height={14} rx={7} fill="#ffffff" /><text x={x+10} y={y+h-8} fill="#000000" fontSize={9} fontWeight="bold">${Math.round(ob.bottom).toLocaleString()}</text></g>)
+      // FIXED: label OUTSIDE box to the right, box lighter so candle shows through
+      return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill="#000000" fillOpacity={isSel ? 0.55 : 0.35} stroke="#ffffff" strokeWidth={isSel ? 2 : 1.5} strokeDasharray="6 4" /><rect x={x+w+6} y={y} width={labelW} height={16} rx={8} fill="#000000" fillOpacity={0.9} stroke="#ffffff" strokeWidth={0.8} /><text x={x+w+13} y={y+12} fill={labelColor} fontSize={10} fontWeight="bold">{label}</text><rect x={x+w+6} y={y+h-16} width={64} height={14} rx={7} fill="#ffffff" /><text x={x+w+12} y={y+h-6} fill="#000000" fontSize={9} fontWeight="bold">${Math.round(ob.bottom).toLocaleString()}</text></g>)
     })
   }
 
@@ -592,13 +573,12 @@ export default function Home() {
             {tool !== 'cross' ? (
               <svg className="absolute inset-0 w-full h-full" style={{ touchAction: 'none', zIndex: 10 }} onMouseDown={onOverlayMouseDown} onDoubleClick={onOverlayDoubleClick}>
                 <rect x={0} y={0} width="100%" height="100%" fill="transparent" />
-                {renderZones()}
                 {renderOrderBlocks()}
                 {drawings.map(renderDrawing)}
               </svg>
             ) : (
               <svg className="absolute inset-0 w-full h-full pointer-events-none" style={{zIndex: 11}}>
-                <g style={{ pointerEvents: 'auto' }}>{renderZones()}{renderOrderBlocks()}{drawings.map(renderDrawing)}</g>
+                <g style={{ pointerEvents: 'auto' }}>{renderOrderBlocks()}{drawings.map(renderDrawing)}</g>
               </svg>
             )}
             {(!isLandscape || showLandscapeControls) && (
