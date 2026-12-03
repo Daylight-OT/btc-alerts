@@ -48,6 +48,25 @@ function mergeLockedZones(prev: any[], incoming: any[], price: number) {
   return out
 }
 
+function mergeLockedOB(prev: OB[], incoming: OB[], price: number) {
+  if (!prev.length) return incoming
+  if (!incoming.length) return prev
+  const pick = (type: 'bullish' | 'bearish') => {
+    const locked = prev.find(o => o.type === type)
+    const fresh = incoming.find(o => o.type === type)
+    if (!locked) return fresh
+    if (!fresh) return locked
+    const broken = type === 'bullish' ? price < locked.bottom : price > locked.top
+    if (broken) return fresh
+    if (Math.abs(Number(fresh.time) - Number(locked.time)) < 3600) return locked
+    return locked
+  }
+  const out: OB[] = []
+  const b = pick('bullish'); if (b) out.push(b)
+  const s = pick('bearish'); if (s) out.push(s)
+  return out
+}
+
 export default function Home() {
   const [price, setPrice] = useState(0)
   const [zones, setZones] = useState<any[]>([])
@@ -84,6 +103,7 @@ export default function Home() {
   const [showForecast, setShowForecast] = useState(false)
   const [showOB, setShowOB] = useState(false)
   const [orderBlocks, setOrderBlocks] = useState<OB[]>([])
+  const lockedOBRef = useRef<OB[]>([])
   const [isLandscape, setIsLandscape] = useState(false)
   const [showLandscapeControls, setShowLandscapeControls] = useState(false)
   const lockedZonesRef = useRef<any[]>(getInitialLockedZones())
@@ -163,6 +183,13 @@ export default function Home() {
     return out
   }, [])
 
+  const applyOB = useCallback((candles: any[]) => {
+    const fresh = calcOrderBlocks(candles)
+    const merged = mergeLockedOB(lockedOBRef.current, fresh, candles[candles.length-1]?.close || priceRef.current)
+    const same = merged.length === lockedOBRef.current.length && merged.every((m,i) => m.time === lockedOBRef.current[i]?.time && m.top === lockedOBRef.current[i]?.top)
+    if (!same) { lockedOBRef.current = merged; setOrderBlocks(merged) }
+  }, [calcOrderBlocks])
+
   useEffect(() => {
     let ws: WebSocket | null = null
     let retry: any = null
@@ -191,7 +218,7 @@ export default function Home() {
           candles.push(nc)
           series.update(nc)
           candlesRef.current = [...candles]
-          setOrderBlocks(calcOrderBlocks(candles))
+          applyOB(candles)
         }
       }
     }
@@ -249,7 +276,7 @@ export default function Home() {
       } catch {}
     }, 1000)
     return () => { stopped = true; if (retry) clearTimeout(retry); if (poll) clearInterval(poll); try { ws?.close() } catch {} }
-  }, [timeframe, calcOrderBlocks])
+  }, [timeframe, applyOB])
 
   useEffect(() => {
     const check = () => setIsLandscape(window.innerWidth > window.innerHeight)
@@ -296,7 +323,6 @@ export default function Home() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, drawings])
 
   const toXY2 = useCallback((pt: Pt) => {
@@ -416,19 +442,17 @@ export default function Home() {
         formatted = d.candles.map((c:any)=>({ time: Math.floor(new Date(c.time).getTime()/1000) as any, open: parseFloat(c.open), high: parseFloat(c.high), low: parseFloat(c.low), close: parseFloat(c.close) }))
         candles.setData(formatted); candlesRef.current = formatted
         if (formatted.length) { setPrice(formatted[formatted.length-1].close); priceRef.current = formatted[formatted.length-1].close }
-        setOrderBlocks(calcOrderBlocks(formatted))
+        applyOB(formatted)
       }
-      // FIXED: 1 label per zone - Top line no label, Bottom line has combined label, so thin zones don't overlap
       ;(locked||[]).forEach((z:any)=>{
         const isSupply = z.type === 'supply'
         const color = isSupply ? '#ef4444' : '#22c55e'
         candles.createPriceLine({ price: Number(z.top), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: '' })
-        candles.createPriceLine({ price: Number(z.bottom), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${isSupply ? 'SUPPLY' : 'DEMAND'} $${Math.round(Number(z.bottom)).toLocaleString()}-${Math.round(Number(z.top)).toLocaleString()} • SL $${Math.round(Number(isSupply ? z.top : z.bottom)).toLocaleString()} • ${z.strength}` })
+        candles.createPriceLine({ price: Number(z.bottom), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${isSupply ? 'SUPPLY' : 'DEMAND'} $${Math.round(Number(z.bottom)).toLocaleString()}-${Math.round(Number(z.top)).toLocaleString()} • ${z.strength}` })
       })
       setTick(t=>t+1)
     }).catch(()=>setStatus('Backend offline'))
     return () => { chart.remove() }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeframe])
 
   useEffect(() => {
@@ -486,7 +510,6 @@ export default function Home() {
     return orderBlocks.map(ob => {
       const pTop = toXY2({ l: ob.time, p: ob.top })
       const pBot = toXY2({ l: ob.time, p: ob.bottom })
-      // FIXED: OB box only 12 bars wide, NOT to end of chart
       const interval = candlesRef.current.length > 1 ? Number(candlesRef.current[1].time) - Number(candlesRef.current[0].time) : 3600
       const pEnd = toXY2({ l: Number(ob.time) + interval * 12, p: ob.top })
       const x = pTop.x
@@ -498,7 +521,6 @@ export default function Home() {
       const isSel = selectedId === ob.id
       const label = isBull ? 'BULL OB' : 'BEAR OB'
       const labelW = label.length * 7 + 14
-      // FIXED: label ABOVE box, price BELOW box, box almost transparent so candle shows
       return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill="#000000" fillOpacity={isSel ? 0.25 : 0.12} stroke="#ffffff" strokeWidth={isSel ? 2 : 1.2} strokeDasharray="6 4" /><rect x={x} y={y - 20} width={labelW} height={16} rx={8} fill="#000000" fillOpacity={0.9} stroke="#ffffff" strokeWidth={0.8} /><text x={x+7} y={y - 8} fill={labelColor} fontSize={10} fontWeight="bold">{label}</text><rect x={x} y={y + h + 4} width={64} height={14} rx={7} fill="#ffffff" /><text x={x+6} y={y + h + 14} fill="#000000" fontSize={9} fontWeight="bold">${Math.round(ob.bottom).toLocaleString()}</text></g>)
     })
   }
