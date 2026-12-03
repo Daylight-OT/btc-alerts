@@ -418,12 +418,12 @@ export default function Home() {
         if (formatted.length) { setPrice(formatted[formatted.length-1].close); priceRef.current = formatted[formatted.length-1].close }
         setOrderBlocks(calcOrderBlocks(formatted))
       }
-      // FIXED: Zones = NATIVE price lines (glued to price, never float). Top + Bottom = box range for SL.
+      // FIXED: 1 label per zone - Top line no label, Bottom line has combined label, so thin zones don't overlap
       ;(locked||[]).forEach((z:any)=>{
         const isSupply = z.type === 'supply'
         const color = isSupply ? '#ef4444' : '#22c55e'
-        candles.createPriceLine({ price: Number(z.top), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${isSupply ? 'SUPPLY TOP • SL' : 'DEMAND TOP'} $${Math.round(Number(z.top)).toLocaleString()}` })
-        candles.createPriceLine({ price: Number(z.bottom), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${isSupply ? 'SUPPLY BOT' : 'DEMAND BOT • SL'} $${Math.round(Number(z.bottom)).toLocaleString()} • ${z.strength}` })
+        candles.createPriceLine({ price: Number(z.top), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: false, title: '' })
+        candles.createPriceLine({ price: Number(z.bottom), color, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: `${isSupply ? 'SUPPLY' : 'DEMAND'} $${Math.round(Number(z.bottom)).toLocaleString()}-${Math.round(Number(z.top)).toLocaleString()} • SL $${Math.round(Number(isSupply ? z.top : z.bottom)).toLocaleString()} • ${z.strength}` })
       })
       setTick(t=>t+1)
     }).catch(()=>setStatus('Backend offline'))
@@ -486,7 +486,9 @@ export default function Home() {
     return orderBlocks.map(ob => {
       const pTop = toXY2({ l: ob.time, p: ob.top })
       const pBot = toXY2({ l: ob.time, p: ob.bottom })
-      const pEnd = toXY2({ l: ob.endTime, p: ob.top })
+      // FIXED: OB box only 12 bars wide, NOT to end of chart
+      const interval = candlesRef.current.length > 1 ? Number(candlesRef.current[1].time) - Number(candlesRef.current[0].time) : 3600
+      const pEnd = toXY2({ l: Number(ob.time) + interval * 12, p: ob.top })
       const x = pTop.x
       const w = Math.max(40, pEnd.x - pTop.x)
       const y = Math.min(pTop.y, pBot.y)
@@ -496,8 +498,8 @@ export default function Home() {
       const isSel = selectedId === ob.id
       const label = isBull ? 'BULL OB' : 'BEAR OB'
       const labelW = label.length * 7 + 14
-      // FIXED: label OUTSIDE box to the right, box lighter so candle shows through
-      return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill="#000000" fillOpacity={isSel ? 0.55 : 0.35} stroke="#ffffff" strokeWidth={isSel ? 2 : 1.5} strokeDasharray="6 4" /><rect x={x+w+6} y={y} width={labelW} height={16} rx={8} fill="#000000" fillOpacity={0.9} stroke="#ffffff" strokeWidth={0.8} /><text x={x+w+13} y={y+12} fill={labelColor} fontSize={10} fontWeight="bold">{label}</text><rect x={x+w+6} y={y+h-16} width={64} height={14} rx={7} fill="#ffffff" /><text x={x+w+12} y={y+h-6} fill="#000000" fontSize={9} fontWeight="bold">${Math.round(ob.bottom).toLocaleString()}</text></g>)
+      // FIXED: label ABOVE box, price BELOW box, box almost transparent so candle shows
+      return (<g key={ob.id} onClick={(e)=>{e.stopPropagation(); focusOrderBlock(ob)}} style={{cursor:'pointer', pointerEvents:'auto'}}><rect x={x} y={y} width={w} height={h} fill="#000000" fillOpacity={isSel ? 0.25 : 0.12} stroke="#ffffff" strokeWidth={isSel ? 2 : 1.2} strokeDasharray="6 4" /><rect x={x} y={y - 20} width={labelW} height={16} rx={8} fill="#000000" fillOpacity={0.9} stroke="#ffffff" strokeWidth={0.8} /><text x={x+7} y={y - 8} fill={labelColor} fontSize={10} fontWeight="bold">{label}</text><rect x={x} y={y + h + 4} width={64} height={14} rx={7} fill="#ffffff" /><text x={x+6} y={y + h + 14} fill="#000000" fontSize={9} fontWeight="bold">${Math.round(ob.bottom).toLocaleString()}</text></g>)
     })
   }
 
